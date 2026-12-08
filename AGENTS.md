@@ -1,7 +1,7 @@
 # Agent guidance
 
-Read README.md, docs/ARCHITECTURE.md and docs/VALIDATION.md before changes.
-Read docs/WRITING.md before editing documentation.
+Read README.md and docs/ARCHITECTURE.md before changes.
+Read the writing rules in docs/CONTRIBUTING.md before editing documentation.
 
 The owner's target is a retail PS5 on firmware 12.70 with an active jailbreak and ELF loader.
 Do not update the firmware.
@@ -24,6 +24,9 @@ The runtime comes from independently authored source, not extracted Sony code.
 Preserve source pins, locally recorded checksums, attribution and GPL notices.
 
 Run make check after an edit batch.
+Before you commit, run `git fetch --tags` and `python3 scripts/check_release_version.py`.
+If it reports that the version is not above the latest release, bump `VERSION` and `contentVersion` in `sce_sys/param.json` and its copy in `patches/evo.patch`.
+Raise the prerelease number, for example 0.2.0-alpha.7 to 0.2.0-alpha.8, and raise `contentVersion` by one, for example 01.000.014 to 01.000.015.
+Bump once per branch. Do not bump again when the branch is already above the latest release.
 Build changed native code.
-Record hardware hashes, environment versions and observed results in docs/VALIDATION.md.
-Keep failed results and pending tests explicit.
+Keep untested features marked as pending in README.md. Keep failed results explicit.

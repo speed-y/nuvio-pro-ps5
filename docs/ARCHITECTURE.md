@@ -2,7 +2,7 @@
 
 ## Component boundaries
 
-[SOURCE-VERIFIED] The port uses the source revisions in [Sources](SOURCES.md).
+The port uses the source revisions in [Sources](SOURCES.md).
 The console runs an EVO-derived native title with the identity `PPSA99996`. The
 browser UI travels inside the title folder. The title loads its embedded
 permission helper through the existing ELF loader and serves the UI over loopback.
@@ -253,8 +253,8 @@ Unrelated decoder failures and native-library playback retain their existing err
 
 ## Decoder and seeking
 
-EVO owns demuxing, audio, native decoding and stream cleanup. [TESTED-ON-CONSOLE] The log identifies `sceVideodec2` for the
-recorded H.264 streams. See [Validation](VALIDATION.md) for dimensions and hashes.
+EVO owns demuxing, audio, native decoding and stream cleanup. The log identifies `sceVideodec2` for the
+recorded H.264 streams.
 
 EVO clears the local media path for web provider streams. EVO 0.12.0 accepts
 provider seeks with an active demuxer and announces only accepted requests.
@@ -263,7 +263,7 @@ The adapter checks those upstream guards before building.
 Nuvio uses FFmpeg's single HTTP reader for network files. It preserves provider
 headers and range seeking. HTTP429 and HTTP503 responses use bounded reconnects
 and respect Retry-After. EVO's six-connection cache caused rate limits after seeks
-on the recorded UsenetStreamer source. See [Validation](VALIDATION.md).
+on the recorded UsenetStreamer source.
 
 The fix does not change decoder timing and does not force a shorter settle
 interval. Source access, keyframes, demuxing and network delay all affect seek
@@ -298,7 +298,7 @@ endpoints use HTTPS. The proxy does not encrypt the loopback UI connection.
 ## Permissions and firmware
 
 The first native title could read `/data` and reach the host server, but it had no
-permission to bind the loopback proxy. [TESTED-ON-CONSOLE] The failed bind
+permission to bind the loopback proxy. The failed bind
 returned `errno=13` on firmware 13.60. File access alone therefore did not give
 the network permission the proxy needs.
 
@@ -312,9 +312,9 @@ The SDK v0.43 sample places the title at byte 20.
 This is an API buffer, not a kernel offset.
 `scripts/app_info.h` checks for one exact, terminated Nuvio title within that bounded buffer.
 The promotion and close helpers query the identity again before acting.
-[TESTED-ON-CONSOLE] Credential changes and readback succeeded on 12.70 and 13.60.
-[TESTED-ON-CONSOLE] The owner reported UI loading, existing profiles and playback on 12.70 with the earlier two-version candidate.
-[UNKNOWN] The SDK-gated candidate and all other firmware versions still need console validation.
+Credential changes and readback succeeded on 12.70 and 13.60.
+The owner reported UI loading, existing profiles and playback on 12.70 with the earlier two-version candidate.
+The SDK-gated candidate and all other firmware versions still need console validation.
 SDK recognition alone does not establish compatibility of the native title, resident loader or browser.
 
 The legacy watcher also serves the browser UI from `webui/` in the title folder,
@@ -324,51 +324,51 @@ promotes once. Neither adds a new exploit or hypervisor access.
 
 ### Unpromoted loopback diagnostic
 
-[SOURCE-VERIFIED] The pinned EVO proxy creates an IPv4 TCP socket, binds
+The pinned EVO proxy creates an IPv4 TCP socket, binds
 `127.0.0.1:8686`, then listens. The previous log combined bind and listen
 failures, so the build adapter now records socket, bind, listen and accepted
 browser connections separately.
 
-[SOURCE-VERIFIED] Nuvio's `sce_sys/param.json` has title identity and app
+Nuvio's `sce_sys/param.json` has title identity and app
 attributes, but no inspected field that grants the proxy's missing network
 permission. The package adapter signs `eboot.elf` into `eboot.bin` and includes
 `sce_module/libc.prx`. It does not add a credential change or runtime launch
 argument. This inspection does not establish what firmware 13.60 grants a
 fake-signed title.
 
-[SOURCE-VERIFIED] The native import table includes `libSceNet.prx`,
+The native import table includes `libSceNet.prx`,
 `libScePosixForWebKit.prx` and `libkernel.prx`. These imports identify linked
 interfaces. They do not show whether the title can bind a loopback socket.
 `param.json` requests the `launchActivity` intent, and the package script builds
 the app module directly. It does not supply a separate launch command or
 environment variables.
 
-[SOURCE-VERIFIED] The Stremio port at `a4b12fb515a3044f073f4befba0dd90d8244eddd`
+The Stremio port at `a4b12fb515a3044f073f4befba0dd90d8244eddd`
 adapts socket `fcntl`, DNS lookup, thread stack size and `pipe`. Its packaging
 also sets memory fields in `param.json` and signs a native title. Those changes
 do not implement a listener or alter title credentials. Nuvio copies none of
 that code. The pin and archive hash are in [Sources](SOURCES.md).
 
-[UNKNOWN] An unpromoted Nuvio title has not yet demonstrated that it can bind
-and accept a loopback connection on firmware 13.60. See [Validation](VALIDATION.md)
-for the diagnostic build and console sequence. Keep the boot helper until that
+An unpromoted Nuvio title has not yet demonstrated that it can bind
+and accept a loopback connection on firmware 13.60. See [Build](BUILD.md)
+for the diagnostic build. Keep the boot helper until that
 test passes.
 
 ### Signing metadata experiment
 
-[SOURCE-VERIFIED] EVO's signer accepts `--authority` and `--auth-info`.
+EVO's signer accepts `--authority` and `--auth-info`.
 The SDK v0.43 `samples/install_app/Makefile` provides both values for its sample.
 The build option `--auth-profile sdk-install-app` copies those exact values into
 the title's signed container and records their source hash in the receipt.
 It leaves the generated runtime unchanged.
 
-[SOURCE-VERIFIED] Inspected kstuff revision
+Inspected kstuff revision
 `d44a25400ecfab7e31afe9eb2c7c7c99770e8f56` reads embedded authentication info
 and uses it instead of its default executable profile.
 See [Sources](SOURCES.md) for the implementation reference.
 
-[INFERENCE] A title signing profile may remove the runtime promotion step.
-[UNKNOWN] The SDK profile's listener permission on firmware 13.60 still needs
+A title signing profile may remove the runtime promotion step.
+The SDK profile's listener permission on firmware 13.60 still needs
 the unpromoted console test.
 The release packager rejects this experimental profile.
 
@@ -387,7 +387,7 @@ The build copies only selected browser configuration fields, not owner account s
 TMDB integration and its metadata options still follow the active profile's settings.
 
 A payload runs as its own process rather than inside the title, so the server is
-single-threaded and driven from the payload's own loop. [TESTED-ON-CONSOLE] A
+single-threaded and driven from the payload's own loop. A
 threaded accept loop bound the port and then stopped answering, while a loop on
 the process's main thread served every request.
 
