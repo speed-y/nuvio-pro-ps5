@@ -96,8 +96,7 @@ the checksum-pinned SDK v0.43 archive. The port uses no kstuff source code.
 
 ## Hardware source
 
-Pull requests record console results. The original
-session record stays in the private development workspace. Raw console logs and
+The original session record stays in the private development workspace. Raw console logs and
 private settings are not publication inputs. Use filtered excerpts with exact
 artifact identities.
 

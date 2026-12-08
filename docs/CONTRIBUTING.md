@@ -16,8 +16,7 @@ working example before you add a platform API call.
 3. Inspect the generated patches for that build.
 4. Run `git diff --check`.
 5. Check the source inventory for private files.
-6. Record new console results in the pull request description. The template lists the fields.
-7. Commit and push the reviewed change.
+6. Commit and push the reviewed change.
 
 The checks run without a console. A host test never uses a configured console
 address. Native build and deployment stay separate operations. A prose edit needs

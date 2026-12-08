@@ -338,7 +338,7 @@ cp build/build.json config/installed-build.json
 5. Run the updater with the installed receipt.
 6. Save the new receipt after the updater succeeds.
 7. Launch Nuvio.
-8. Run the console test checklist from the pull request template.
+8. Check startup, playback and the return to browsing on the console.
 
 ```sh
 python3 scripts/update.py \
@@ -388,7 +388,6 @@ Keep the normal boot payload running for the current release's UI check.
 Use a fresh jailbreak without that payload for the unpromoted diagnostic.
 
 Save the new installed receipt after the updater succeeds.
-Record TV observations and playback tests separately in the pull request.
 
 ## Copy synced addons into native EVO
 

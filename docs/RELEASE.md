@@ -45,7 +45,7 @@ Asset URLs use the current repository, not the upstream repository.
 1. Raise `VERSION` and `contentVersion` in `sce_sys/param.json` on your branch before merging to `main`.
 2. Run `make check`.
 3. Build the candidate with `make build` if native code changed.
-4. Test the candidate on the console and record the result in the pull request description.
+4. Test the candidate on the console.
 5. Commit the source and the documentation, then merge the pull request into `main`.
 
 Merging or pushing to `main` triggers the Release workflow automatically.

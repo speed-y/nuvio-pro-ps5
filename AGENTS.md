@@ -29,5 +29,4 @@ If it reports that the version is not above the latest release, bump `VERSION` a
 Raise the prerelease number, for example 0.2.0-alpha.7 to 0.2.0-alpha.8, and raise `contentVersion` by one, for example 01.000.014 to 01.000.015.
 Bump once per branch. Do not bump again when the branch is already above the latest release.
 Build changed native code.
-Record console results, environment versions and artifact hashes in the pull request description.
 Keep untested features marked as pending in README.md. Keep failed results explicit.

@@ -47,7 +47,6 @@ Their work made this possible. This fork preserves their history, credits and li
 
 The interface still uses the PS5 system browser. Playback uses native EVO code with hardware video decoding and audio output.
 Controller support is the focus, but system-pointer suppression remains unresolved and the latest combined build still needs console testing.
-Pull requests record console test results for each build.
 
 ## Start here
 
@@ -222,7 +221,6 @@ With my permission, an agent on my Mac installed console builds and verified the
 I set the direction, choose features and assets, authorize console operations and test behavior on my PS5.
 That does not mean every line has independent human review or a security audit.
 Passing builds, tests and installation hashes do not prove that everything works on a console.
-Pull requests record actual hardware results separately from those checks.
 
 The background came from Gemini after AI-assisted prompt iteration. I supplied the music WAV as a ChatGPT-created track.
 Amp resized and converted the artwork, adjusted the audio level and converted the music to looped ATRAC9.
