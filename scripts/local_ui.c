@@ -40,21 +40,21 @@ static int local_send_all(int fd, const char *bytes, size_t count)
 }
 
 static int local_head(int fd, int status, const char *reason,
-                       const char *mime, uint64_t size)
+                       const char *mime, uint64_t size, const char *cache)
 {
     char head[384];
     int n = snprintf(head, sizeof head,
                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\n"
-                     "Content-Length: %llu\r\nCache-Control: no-cache\r\n"
+                     "Content-Length: %llu\r\nCache-Control: %s\r\n"
                      "Connection: close\r\n\r\n", status, reason, mime,
-                     (unsigned long long)size);
+                     (unsigned long long)size, cache);
     if (n <= 0 || (size_t)n >= sizeof head) return -1;
     return local_send_all(fd, head, (size_t)n);
 }
 
 static int local_error(int fd, int status, const char *reason)
 {
-    return local_head(fd, status, reason, "text/plain", 0) == 0 ? status : -1;
+    return local_head(fd, status, reason, "text/plain", 0, "no-store") == 0 ? status : -1;
 }
 
 static int local_open(const char *root, char *relative)
@@ -207,7 +207,8 @@ int nuvio_local_ui_send(int fd, const char *root, const char *method,
     } else {
         hook_len = 0;
     }
-    if (local_head(fd, 200, "OK", mime, file_size) != 0) goto cleanup;
+    const char *cache = !strncmp(mime, "text/html", 9) ? "no-store" : "no-cache";
+    if (local_head(fd, 200, "OK", mime, file_size, cache) != 0) goto cleanup;
     if (head_only) { result = 200; goto cleanup; }
     if (html) {
         if (local_send_all(fd, html, insertion) != 0 ||

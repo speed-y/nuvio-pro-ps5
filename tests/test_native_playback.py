@@ -231,12 +231,23 @@ static int prospero_request_inplace_seek(double, int) { return accepted; }
 static int evo_audio_seek_begin() { return audio_parked; }
 static void evo_boot_log(const char*, ...) {}
 static void pp_stage_bc(const char*, const char*) {}
-static void pp_playback_resume(int*) {}
+static int resume_calls = 0;
+static void pp_playback_resume(int*) { ++resume_calls; }
 static void pp_playback_notify_seek_begin(int*, int64_t) {}
 static void pp_playback_notify_seek_end(int*, int, int, int) {}
+enum class PlaybackEvent { Play, Pause };
+struct PlaybackFsm {
+    bool paused = false;
+    void postEvent(PlaybackEvent ev) {
+        if (ev == PlaybackEvent::Play) { paused = false; player_paused = 0; }
+        else if (ev == PlaybackEvent::Pause) { paused = true; player_paused = 1; }
+    }
+};
 struct PlaybackController {
     double m_resumeBaseOffset = 0, m_scrubTargetSeconds = 0;
+    PlaybackFsm m_playbackFsm;
     bool isActive() const { return true; }
+    bool isPaused() const { return m_playbackFsm.paused; }
     bool isScrubbing() const { return false; }
     double getPositionSeconds() const {
 ''' + getter + r'''
@@ -257,7 +268,15 @@ int main() {
         accepted = 0;
         player.seekTo(target);
         assert(player.getPositionSeconds() == 1080); // Request rejected.
+        // Refused seek while paused must keep FSM and engine paused.
+        player.m_playbackFsm.postEvent(PlaybackEvent::Pause);
+        resume_calls = 0;
+        player.seekTo(target);
+        assert(player.isPaused() && player_paused == 1 && resume_calls == 0);
+        // Accepted seek while paused resumes FSM alongside restore_paused=0.
         accepted = 1;
+        player.seekTo(target);
+        assert(!player.isPaused() && player_paused == 0);
         for (int video : {0, 1}) for (int paused : {0, 1}) {
             video_thread_running = 1; video_decode_parked = video;
             audio_parked = 0;

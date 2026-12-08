@@ -142,9 +142,13 @@ int main(int argc, char **argv) {
             (self.root / 'index.html').write_bytes(source)
             status, fields, body = self.request('/')
             self.assertEqual(status, 200)
+            self.assertEqual(fields['Cache-Control'], 'no-store')
             self.assertEqual(int(fields['Content-Length']), len(body))
             if source.startswith(b'<header>'):
                 self.assertTrue(body.startswith(self.hook.encode()))
+        css_status, css_fields, _ = self.request('/css/bundle.css')
+        self.assertEqual(css_status, 200)
+        self.assertEqual(css_fields['Cache-Control'], 'no-cache')
 
     def test_closed_browser_socket_does_not_terminate_the_server_process(self):
         result = subprocess.run([str(self.binary), str(self.root), 'DROP',

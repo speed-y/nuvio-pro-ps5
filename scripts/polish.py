@@ -315,6 +315,555 @@ void EvoRmlApp::RenderNuvio(uint32_t* framebuffer, int width, int height, const 
     native_preferences.patch_native(app)
     import native_skin
     native_skin.patch_native(app)
+    patch_self_update(app)
+    patch_webui_resilience(app)
+
+
+def patch_self_update(app):
+    shutil.copyfile(Path(__file__).parent/'ps5_self_update_protocol.h',
+                    app/'include/ps5_self_update_protocol.h')
+    web = app/'src/evo_webui.c'
+    replace(web, 'static void serve_evo(int fd, const char *path)',
+        (Path(__file__).parent/'ps5-self-update.c').read_text() +
+        '\nstatic void serve_evo(int fd, const char *path)')
+    replace(web, '        else if (!strncmp(path, "/evo/speedtest/", 15))',
+        '''        else if (!strncmp(path, "/evo/update/", 12))
+            serve_self_update(fd, method, path, req, got, hl);
+        else if (!strncmp(path, "/evo/speedtest/", 15))''')
+    replace(web, '    speedtest_suspend();\n    s_srv_stop = 1;',
+        '    speedtest_suspend();\n    evo_webui_update_set_blocked(1);\n    s_srv_stop = 1;')
+    replace(web, '    speedtest_resume();\n    s_state = P_RUN;\n    s_frames = 0;',
+        '    speedtest_resume();\n    evo_webui_update_set_blocked(0);\n    s_state = P_RUN;\n    s_frames = 0;')
+    replace(web, '        if (url[0]) speedtest_suspend();',
+        '        if (url[0]) { speedtest_suspend(); evo_webui_update_set_blocked(1); }')
+    header = app/'include/evo_webui.h'
+    header.write_text(header.read_text() + '''
+#ifdef __cplusplus
+extern "C" {
+#endif
+void evo_webui_update_set_blocked(int blocked);
+int evo_webui_take_update_exit(void);
+#ifdef __cplusplus
+}
+#endif
+''')
+    application = app/'core/src/Application.cpp'
+    replace(application, 'const int appId = sceSystemServiceGetAppId("PPSA99039");',
+        'const int appId = sceSystemServiceGetAppId("PPSA99996");')
+    replace(application, '        if (evo_webui_take_settings_requested() && m_screenManager) {',
+        '''        if (evo_webui_take_update_exit()) {
+            evo_webui_shutdown();
+            requestCloseAndExit();
+        }
+        if (evo_webui_take_settings_requested() && m_screenManager) {''')
+
+
+WEBUI_STORAGE_C = r'''/* GET /evo/storage: validated saved copy ("{}" only on genuine ENOENT of both
+ * primary and .bak). POST: validate JSON object and write .bak with fsync before
+ * primary, so a Rest Mode / teardown interruption never leaves a torn-only file. */
+static int storage_is_valid_json_object(const char *buf, size_t len)
+{
+    if (!buf || !len || len > STORE_MAX) return 0;
+    cJSON *root = cJSON_ParseWithLength(buf, len);
+    int ok = root != NULL && cJSON_IsObject(root);
+    cJSON_Delete(root);
+    return ok;
+}
+
+static int storage_write_file(const char *p, const char *buf, size_t len)
+{
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return 0;
+    size_t done = 0;
+    int ok = 1;
+    while (done < len) {
+        ssize_t w = write(fd, buf + done, len - done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { ok = 0; break; }
+        done += (size_t)w;
+    }
+    if (ok && fsync(fd) != 0) ok = 0;
+    if (close(fd) != 0) ok = 0;
+    return ok;
+}
+
+static int storage_read_valid(const char *p, char **out_buf, size_t *out_len, int *out_missing)
+{
+    *out_buf = NULL;
+    *out_len = 0;
+    *out_missing = 0;
+    FILE *f = fopen(p, "rb");
+    if (!f) {
+        *out_missing = (errno == ENOENT);
+        return 0;
+    }
+    size_t cap = 65536, n = 0;
+    char *b = malloc(cap);
+    int io_err = (b == NULL);
+    while (b) {
+        if (n == cap) {
+            if (cap >= STORE_MAX) { io_err = 1; break; }
+            size_t next_cap = cap * 2;
+            if (next_cap > STORE_MAX) next_cap = STORE_MAX;
+            char *nb = realloc(b, next_cap);
+            if (!nb) { io_err = 1; break; }
+            b = nb;
+            cap = next_cap;
+        }
+        size_t r = fread(b + n, 1, cap - n, f);
+        if (r == 0) {
+            if (ferror(f)) io_err = 1;
+            break;
+        }
+        n += r;
+    }
+    if (!io_err && n == STORE_MAX && fgetc(f) != EOF) io_err = 1;
+    fclose(f);
+    if (!io_err && n > 0 && storage_is_valid_json_object(b, n)) {
+        *out_buf = b;
+        *out_len = n;
+        return 1;
+    }
+    free(b);
+    return 0;
+}
+
+static void serve_storage(int fd, const char *method, char *req, size_t got, size_t hl)
+{
+    char path[512], bak[520];
+    pthread_mutex_lock(&s_store_mx);
+    snprintf(path, sizeof path, "%s", s_store_path);
+    pthread_mutex_unlock(&s_store_mx);
+    if (!path[0]) {
+        respond(fd, "503 Service Unavailable", "text/plain", "storage not ready", 17);
+        return;
+    }
+    snprintf(bak, sizeof bak, "%s.bak", path);
+
+    if (!strcmp(method, "POST")) {
+        char cl[32];
+        long n = header_value(req, hl, "Content-Length", cl, sizeof cl) ? parse_long(cl) : -1;
+        if (n < 0 || n > (long)STORE_MAX) {
+            respond(fd, "413 Payload Too Large", "text/plain", "too large", 9);
+            return;
+        }
+        char *b = malloc((size_t)n + 1);
+        if (!b) { respond(fd, "500 Internal Server Error", "text/plain", "oom", 3); return; }
+        size_t have = got - hl;
+        if (have > (size_t)n) have = (size_t)n;
+        memcpy(b, req + hl, have);
+        while (have < (size_t)n) {
+            ssize_t r = recv(fd, b + have, (size_t)n - have, 0);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            have += (size_t)r;
+        }
+        if (have != (size_t)n) {
+            free(b);
+            tlog("storage: short POST (%zu/%ld)", have, n);
+            respond(fd, "500 Internal Server Error", "text/plain", "", 0);
+            return;
+        }
+        if (!storage_is_valid_json_object(b, have)) {
+            free(b);
+            tlog("storage: rejected invalid JSON (%ld bytes)", n);
+            respond(fd, "400 Bad Request", "text/plain", "invalid json", 12);
+            return;
+        }
+        int ok = 0;
+        pthread_mutex_lock(&s_store_mx);
+        evo_mkdir(evo_data_path("webui"));
+        if (storage_write_file(bak, b, have))
+            ok = storage_write_file(path, b, have);
+        pthread_mutex_unlock(&s_store_mx);
+        free(b);
+        tlog("storage: saved %ld bytes -> %s", n, ok ? "ok" : "FAILED");
+        respond(fd, ok ? "204 No Content" : "500 Internal Server Error", "text/plain", "", 0);
+        return;
+    }
+
+    char *b = NULL;
+    size_t n = 0;
+    int primary_missing = 0, bak_missing = 0, from_backup = 0;
+    pthread_mutex_lock(&s_store_mx);
+    if (!storage_read_valid(path, &b, &n, &primary_missing)) {
+        if (storage_read_valid(bak, &b, &n, &bak_missing))
+            from_backup = 1;
+    }
+    pthread_mutex_unlock(&s_store_mx);
+    if (b && n) {
+        respond(fd, "200 OK", "application/json", b, n);
+        tlog("storage: restored %zu bytes%s", n, from_backup ? " (backup)" : "");
+    } else if (primary_missing && bak_missing) {
+        respond(fd, "200 OK", "application/json", "{}", 2);
+    } else {
+        tlog("storage: restore failed (primary_missing=%d bak_missing=%d)", primary_missing, bak_missing);
+        respond(fd, "500 Internal Server Error", "text/plain", "storage error", 13);
+    }
+    free(b);
+}'''
+
+
+def patch_webui_storage_and_server(source):
+    def swap(old, new):
+        nonlocal source
+        if source.count(old) != 1:
+            raise RuntimeError('Pinned webui resilience anchor changed: ' + old[:80])
+        source = source.replace(old, new)
+
+    swap('static int  s_listen_fd  = -1;\nstatic volatile int s_srv_stop = 0;',
+         'static int  s_listen_fd  = -1;\nstatic volatile int s_srv_stop = 0;\n'
+         'static volatile int s_srv_dead = 0;\nstatic pthread_t s_accept_th;\n'
+         'static int s_accept_running = 0;')
+    swap('" x.open(\'GET\',\'/evo/log?m=\'+encodeURIComponent(String(m).substring(0,200)),true);x.send(null);}catch(e){}}"',
+         '" x.open(\'GET\',\'/evo/log?m=\'+encodeURIComponent(String(m).substring(0,200)),true);x.send(null);}catch(e){}}"\n'
+         '"if(restoreErr)evoLog(\'storage: \'+restoreErr);"')
+    old_storage = '''/* GET /evo/storage: the saved copy ("{}" when there is none). POST: replace
+ * it with the request body. Written in place - the app module has no rename()
+ * guarantee - under s_store_mx; a torn file only costs a JSON parse failure,
+ * which the hook ignores. */
+static void serve_storage(int fd, const char *method, char *req, size_t got, size_t hl)
+{
+    char path[512];
+    pthread_mutex_lock(&s_store_mx);
+    snprintf(path, sizeof path, "%s", s_store_path);
+    pthread_mutex_unlock(&s_store_mx);
+    if (!path[0]) {
+        respond(fd, "200 OK", "application/json", "{}", 2);
+        return;
+    }
+
+    if (!strcmp(method, "POST")) {
+        char cl[32];
+        long n = header_value(req, hl, "Content-Length", cl, sizeof cl) ? parse_long(cl) : -1;
+        if (n < 0 || n > (long)STORE_MAX) {
+            respond(fd, "413 Payload Too Large", "text/plain", "too large", 9);
+            return;
+        }
+        char *b = malloc((size_t)n + 1);
+        if (!b) { respond(fd, "500 Internal Server Error", "text/plain", "oom", 3); return; }
+        size_t have = got - hl;
+        if (have > (size_t)n) have = (size_t)n;
+        memcpy(b, req + hl, have);
+        while (have < (size_t)n) {
+            ssize_t r = recv(fd, b + have, (size_t)n - have, 0);
+            if (r <= 0) break;
+            have += (size_t)r;
+        }
+        int ok = 0;
+        if (have == (size_t)n) {
+            pthread_mutex_lock(&s_store_mx);
+            FILE *f = fopen(path, "wb");
+            if (!f) {
+                evo_mkdir(evo_data_path("webui"));
+                f = fopen(path, "wb");
+            }
+            if (f) {
+                ok = fwrite(b, 1, have, f) == have;
+                fclose(f);
+            }
+            pthread_mutex_unlock(&s_store_mx);
+        }
+        free(b);
+        tlog("storage: saved %ld bytes -> %s", n, ok ? "ok" : "FAILED");
+        respond(fd, ok ? "204 No Content" : "500 Internal Server Error", "text/plain", "", 0);
+        return;
+    }
+
+    pthread_mutex_lock(&s_store_mx);
+    FILE *f = fopen(path, "rb");
+    char *b = NULL;
+    size_t n = 0;
+    if (f) {
+        size_t cap = 65536;
+        b = malloc(cap);
+        while (b) {
+            if (n == cap) {
+                if (cap >= STORE_MAX) break;
+                char *nb = realloc(b, cap * 2);
+                if (!nb) break;
+                b = nb;
+                cap *= 2;
+            }
+            size_t r = fread(b + n, 1, cap - n, f);
+            if (r == 0) break;
+            n += r;
+        }
+        fclose(f);
+    }
+    pthread_mutex_unlock(&s_store_mx);
+    if (b && n) {
+        respond(fd, "200 OK", "application/json", b, n);
+        tlog("storage: restored %zu bytes", n);
+    } else {
+        respond(fd, "200 OK", "application/json", "{}", 2);
+    }
+    free(b);
+}'''
+    swap(old_storage, WEBUI_STORAGE_C)
+    swap('LOG("title-ui: response status=%d", status);',
+         'tlog("title-ui: response status=%d", status);')
+    old_accept = '''static void *accept_thread(void *arg)
+{
+    (void)arg;
+    while (!s_srv_stop) {
+        playback_progress_checkpoint();
+        struct pollfd listener = {s_listen_fd, POLLIN, 0};
+        int ready = poll(&listener, 1, 1000);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0 || !(listener.revents & POLLIN)) break;
+        int c = accept(s_listen_fd, NULL, NULL);
+        if (c >= 0 && s_srv_stop) { close(c); break; }
+        if (c >= 0) LOG("server: connection accepted");
+        if (c < 0) {
+            if (s_srv_stop) break;
+            if (errno == EINTR) continue;
+            tlog("server: accept errno=%d - stopping", errno);
+            break;
+        }
+        pthread_t t;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 256 * 1024);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&t, &a, conn_thread, (void *)(intptr_t)c) != 0)
+            close(c);
+        pthread_attr_destroy(&a);
+    }
+    return NULL;
+}
+
+static void server_start(void)
+{
+    if (s_listen_fd >= 0) return;'''
+    new_accept = '''static void server_stop_listener(void);
+
+static void *accept_thread(void *arg)
+{
+    (void)arg;
+    while (!s_srv_stop) {
+        playback_progress_checkpoint();
+        struct pollfd listener = {s_listen_fd, POLLIN, 0};
+        int ready = poll(&listener, 1, 1000);
+        if (ready == 0) continue;
+        if (ready < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            tlog("server: poll errno=%d - restarting", errno);
+            s_srv_dead = 1;
+            break;
+        }
+        if (listener.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            tlog("server: listener revents=0x%x - restarting", (unsigned)listener.revents);
+            s_srv_dead = 1;
+            break;
+        }
+        if (!(listener.revents & POLLIN)) continue;
+        int c = accept(s_listen_fd, NULL, NULL);
+        if (c >= 0 && s_srv_stop) { close(c); break; }
+        if (c >= 0) tlog("server: connection accepted");
+        if (c < 0) {
+            if (s_srv_stop) break;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ||
+                errno == ECONNABORTED || errno == ECONNRESET ||
+                errno == ENETDOWN || errno == EPROTO)
+                continue;
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                tlog("server: accept transient errno=%d", errno);
+                struct timespec ts = {0, 50000000L};
+                nanosleep(&ts, NULL);
+                continue;
+            }
+            tlog("server: accept errno=%d - restarting", errno);
+            s_srv_dead = 1;
+            break;
+        }
+        pthread_t t;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 256 * 1024);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&t, &a, conn_thread, (void *)(intptr_t)c) != 0)
+            close(c);
+        pthread_attr_destroy(&a);
+    }
+    return NULL;
+}
+
+static void server_start(void)
+{
+    if (s_srv_dead) server_stop_listener();
+    if (s_listen_fd >= 0) return;'''
+    swap(old_accept, new_accept)
+    swap('    if (listen(fd, 16) != 0) {', '    if (listen(fd, 64) != 0) {')
+    swap('''    s_listen_fd = fd;
+    s_srv_stop = 0;
+    pthread_t t;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&t, &at, accept_thread, NULL);
+    pthread_attr_destroy(&at);
+    LOG("server: 127.0.0.1:%d ready%s%s (thread rc=%d)", s_port,
+        s_up.enabled ? ", proxying " : "", s_up.enabled ? s_up.base : "", rc);
+}
+
+static void server_stop(void)
+{
+    if (s_listen_fd < 0) return;
+    speedtest_suspend();
+    evo_webui_update_set_blocked(1);
+    s_srv_stop = 1;
+    /* Wake the accept thread with a connection of our own; it sees the stop
+     * flag and exits. Then the socket can go. */
+    int w = socket(AF_INET, SOCK_STREAM, 0);
+    if (w >= 0) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_port = htons((uint16_t)s_port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        connect(w, (struct sockaddr *)&a, sizeof a);   /* connect-ok: loopback wake, answers at once */
+        close(w);
+    }
+    close(s_listen_fd);
+    s_listen_fd = -1;
+    LOG("server: stopped");
+}''', '''    s_listen_fd = fd;
+    s_srv_stop = 0;
+    s_srv_dead = 0;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    int rc = pthread_create(&s_accept_th, &at, accept_thread, NULL);
+    pthread_attr_destroy(&at);
+    if (rc == 0) {
+        s_accept_running = 1;
+    } else {
+        close(fd);
+        s_listen_fd = -1;
+    }
+    LOG("server: 127.0.0.1:%d ready%s%s (thread rc=%d)", s_port,
+        s_up.enabled ? ", proxying " : "", s_up.enabled ? s_up.base : "", rc);
+}
+
+static void server_stop_listener(void)
+{
+    if (s_listen_fd < 0 && !s_accept_running) return;
+    s_srv_stop = 1;
+    if (s_listen_fd >= 0) {
+        shutdown(s_listen_fd, SHUT_RDWR);
+        if (!s_srv_dead) {
+            int w = socket(AF_INET, SOCK_STREAM, 0);
+            if (w >= 0) {
+                set_timeouts(w, 1);
+                struct sockaddr_in a;
+                memset(&a, 0, sizeof a);
+                a.sin_family = AF_INET;
+                a.sin_port = htons((uint16_t)s_port);
+                a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                connect(w, (struct sockaddr *)&a, sizeof a);   /* connect-ok: loopback wake, bounded timeout */
+                close(w);
+            }
+        }
+    }
+    if (s_accept_running) {
+        pthread_join(s_accept_th, NULL);
+        s_accept_running = 0;
+    }
+    if (s_listen_fd >= 0) {
+        close(s_listen_fd);
+        s_listen_fd = -1;
+    }
+    s_srv_dead = 0;
+}
+
+static void server_stop(void)
+{
+    if (s_listen_fd < 0 && !s_accept_running) return;
+    speedtest_suspend();
+    evo_webui_update_set_blocked(1);
+    server_stop_listener();
+    LOG("server: stopped");
+}''')
+    swap('''    if (!strcmp(s_hook_profile, "nuvio")) s_nuvio_failure[0] = '\\0';
+    server_start();
+    if (!strcmp(s_hook_profile, "nuvio")) {
+        if (s_listen_fd < 0) {
+            if (!s_nuvio_failure[0])
+                nuvio_fail("Nuvio Pro could not start its page server", "Close Nuvio Pro and open it again. See /data/nuvio/evo.log for details.");
+            s_state = P_OFF;
+            return;
+        }
+        const char *ui_root = nuvio_local_ui_root();
+        char ui_index[512];
+        snprintf(ui_index, sizeof ui_index, "%s/index.html", ui_root);
+        int webui_fd = open(ui_index, O_RDONLY);
+        if (webui_fd < 0) {
+            LOG("startup: webui check failed root=%s errno=%d", ui_root, errno);
+            nuvio_fail("Nuvio Pro is missing its webui folder",
+                       "Install PPSA99996 in a ShadowMountPlus folder, such as /data/homebrew or /mnt/ext1/homebrew on the M.2 drive.");
+            s_state = P_OFF;
+            return;
+        }
+        close(webui_fd);
+    }
+    evo_mkdir(evo_data_path("webui"));
+    char leaf[200];
+    snprintf(leaf, sizeof leaf, "webui/%s_%d.json", s_up.enabled ? s_up.host : "local",
+             s_up.enabled ? s_up.port : s_port);
+    pthread_mutex_lock(&s_store_mx);
+    snprintf(s_store_path, sizeof s_store_path, "%s", evo_data_path(leaf));
+    pthread_mutex_unlock(&s_store_mx);''', '''    if (!strcmp(s_hook_profile, "nuvio")) s_nuvio_failure[0] = '\\0';
+    evo_mkdir(evo_data_path("webui"));
+    char leaf[200];
+    snprintf(leaf, sizeof leaf, "webui/%s_%d.json", s_up.enabled ? s_up.host : "local",
+             s_up.enabled ? s_up.port : s_port);
+    pthread_mutex_lock(&s_store_mx);
+    snprintf(s_store_path, sizeof s_store_path, "%s", evo_data_path(leaf));
+    pthread_mutex_unlock(&s_store_mx);
+    server_start();
+    if (!strcmp(s_hook_profile, "nuvio")) {
+        if (s_listen_fd < 0) {
+            if (!s_nuvio_failure[0])
+                nuvio_fail("Nuvio Pro could not start its page server", "Close Nuvio Pro and open it again. See /data/nuvio/evo.log for details.");
+            s_state = P_OFF;
+            return;
+        }
+        const char *ui_root = nuvio_local_ui_root();
+        char ui_index[512];
+        snprintf(ui_index, sizeof ui_index, "%s/index.html", ui_root);
+        int webui_fd = open(ui_index, O_RDONLY);
+        if (webui_fd < 0) {
+            LOG("startup: webui check failed root=%s errno=%d", ui_root, errno);
+            nuvio_fail("Nuvio Pro is missing its webui folder",
+                       "Install PPSA99996 in a ShadowMountPlus folder, such as /data/homebrew or /mnt/ext1/homebrew on the M.2 drive.");
+            s_state = P_OFF;
+            return;
+        }
+        close(webui_fd);
+    }''')
+    swap('    tlog_drain();\n\n    switch (s_state) {', '''    tlog_drain();
+    if (s_srv_dead) {
+        static uint64_t s_last_restart_ms = 0;
+        struct timespec now_ts;
+        uint64_t now_ms = 0;
+        if (clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0)
+            now_ms = (uint64_t)now_ts.tv_sec * 1000u + (uint64_t)now_ts.tv_nsec / 1000000u;
+        if (!s_last_restart_ms || now_ms - s_last_restart_ms >= 500) {
+            s_last_restart_ms = now_ms;
+            LOG("server: dead listener detected; restarting");
+            server_stop_listener();
+            server_start();
+            if (s_listen_fd < 0) s_srv_dead = 1;
+        }
+    }
+
+    switch (s_state) {''')
+    return source
+
+
+def patch_webui_resilience(app):
+    web = app/'src/evo_webui.c'
+    web.write_text(patch_webui_storage_and_server(web.read_text()))
 
 
 def patch_speedtest(app):
@@ -367,15 +916,18 @@ def patch_storage_hook(source):
     new=r'''/* Storage reads must be complete; an unavailable store is not an empty store.
  * Explicit Storage mutations authorize deletions, including sign-out/reset.
  * Only an acknowledged, serialized loopback POST advances lastSnap. */
-"var lastSnap=null,storeReady=false,ls=null,known=Object.create(null);"
+"var lastSnap=null,storeReady=false,ls=null,known=Object.create(null),restoreErr='';"
 "function snap(){try{var o=Object.create(null),seen=Object.create(null),n=ls.length;"
 " for(var i=0;i<n;i++){var k=ls.key(i);if(k===null||seen[k])return null;var v=ls.getItem(k);"
 "  if(v===null)return null;seen[k]=true;if(v.length<=524288)o[k]=v;}"
 " if(ls.length!==n)return null;for(var k in known){if(!seen[k])return null;}"
 " known=seen;return JSON.stringify(o);}catch(e){return null;}}"
-"try{ls=localStorage;if(!sessionStorage.getItem('__evoRestored')){"
-" var sx=new XMLHttpRequest();sx.open('GET','/evo/storage',false);sx.send(null);"
-" if(sx.status!==200)throw Error('Storage restore unavailable');var so=JSON.parse(sx.responseText);"
+"try{ls=localStorage;if(!sessionStorage.getItem('__evoRestored')||ls.length===0){"
+" var sx=null;for(var a=0;a<3;a++){try{sx=new XMLHttpRequest();sx.open('GET','/evo/storage',false);sx.send(null);"
+"  if(sx.status===200)break;}catch(re){sx=null;}"
+"  if(a<2){var u=Date.now()+100;while(Date.now()<u){}}}"
+" if(!sx||sx.status!==200)throw Error('Storage restore unavailable'+(sx?' ('+sx.status+')':''));"
+" var so=JSON.parse(sx.responseText);"
 " if(!so||typeof so!=='object'||Array.isArray(so))throw Error('Invalid saved storage');"
 " for(var sk in so){if(typeof so[sk]!=='string')throw Error('Invalid saved value');known[sk]=true;}"
 " ls.clear();for(var sk in so){ls.setItem(sk,so[sk]);}"
@@ -387,7 +939,7 @@ def patch_storage_hook(source):
 "   if(method==='clear')known=Object.create(null);else if(method==='removeItem')delete known[String(arguments[0])];"
 "   else known[String(arguments[0])]=true;}return result;};sp[method]=wrapped;"
 "  if(sp[method]!==wrapped)throw Error('Storage mutation tracking unavailable');});storeReady=true;"
-"}catch(e){storeReady=false;}"
+"}catch(e){storeReady=false;restoreErr=String((e&&e.message)||e);}"
 "function saveNow(kind){if(!storeReady)return;try{var sv=snap();if(sv===null||sv===lastSnap)return;"
 " var x=new XMLHttpRequest();x.open('POST','/evo/storage',false);x.setRequestHeader('Content-Type','application/json');"
 " x.send(sv);if(x.status===204)lastSnap=sv;}catch(e){}}"
@@ -527,7 +1079,8 @@ def patch_release_check(nuvio):
     tag,
     title: String(release.name || tag).trim() || tag,
     notes: String(release.body || "").trim(),
-    releaseUrl: String(release.html_url || "").trim() || null
+    releaseUrl: String(release.html_url || "").trim() || null,
+    webosPackage: parseWebosPackage(release, tag)
   };
 }''', '''const FORK_VERSION_TAG = /^v?(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)$/;
 
@@ -543,18 +1096,26 @@ export function parseLatestRelease(release) {
   }
   const tag = match[1];
   const assets = Array.isArray(release.assets) ? release.assets : [];
+  const storeZip = assets.find((item) => item && item.name === "PPSA99996.zip");
   const zip = assets.find((item) => item && item.name === `nuvio-pro-ps5-${tag}.zip`)
-    || assets.find((item) => item && item.name === "PPSA99996.zip");
+    || storeZip;
   const releaseUrl = String(release.html_url || "").trim()
     || "https://github.com/speed-y/nuvio-pro-ps5/releases";
   const downloadUrl = String(zip && zip.browser_download_url || "").trim() || releaseUrl;
+  const storeDigest = String(storeZip && storeZip.digest || "").trim().match(/^sha256:([0-9a-f]{64})$/i);
+  const storeUrl = String(storeZip && storeZip.browser_download_url || "").trim();
+  const storeSize = Number(storeZip && storeZip.size);
+  const ps5Package = storeZip && storeUrl && storeDigest && Number.isFinite(storeSize) && storeSize > 0
+    ? { url: storeUrl, sha256: storeDigest[1].toLowerCase(), size: Math.round(storeSize) }
+    : null;
 
   return {
     tag,
     title: String(release.name || raw).trim() || tag,
     notes: String(release.body || "").trim(),
     releaseUrl,
-    downloadUrl
+    downloadUrl,
+    ps5Package
   };
 }
 
@@ -572,14 +1133,85 @@ export function chooseNewestRelease(releases, currentVersion) {
   }
   return best;
 }''')
-    replace(service, '''    const release = parseLatestRelease(await response.json());
-    if (!release || !isRemoteAppVersionNewer(release.tag, currentVersion)) {
-      return null;
-    }
-    return release;''',
-        '''    const release = chooseNewestRelease(await response.json(), currentVersion);
-    return release;''')
+    replace(service, '''      const release = parseLatestRelease(await response.json());
+      if (!release || !isRemoteAppVersionNewer(release.tag, currentVersion)) {
+        return null;
+      }
+      return release;''',
+        '''      const release = chooseNewestRelease(await response.json(), currentVersion);
+      return release;''')
+    shutil.copyfile(Path(__file__).parent/'ps5-self-update.js',
+                    nuvio/'js/core/update/ps5SelfUpdate.js')
     prompt = nuvio/'js/ui/components/appUpdatePrompt.js'
+    replace(prompt,
+        'import { resolveHomebrewInstaller } from "../../core/update/homebrewUpdateInstaller.js";',
+        'import { resolveHomebrewInstaller } from "../../core/update/homebrewUpdateInstaller.js";\n'
+        'import { resolvePs5Installer } from "../../core/update/ps5SelfUpdate.js";')
+    replace(prompt,
+        '{ documentRef = globalThis.document, onClose, resolveInstaller = resolveHomebrewInstaller } = {}',
+        '{ documentRef = globalThis.document, onClose, resolveInstaller = (u) => (globalThis.__NUVIO_PS5__ ? resolvePs5Installer(u) : resolveHomebrewInstaller(u)) } = {}')
+    replace(prompt, '''      await installer.install(({ installing, percent }) => {
+        if (installing) {
+          setLabel(t("update_installing_ellipsis", "Installing…"));
+        } else {
+          setLabel(percent === null ? downloading : `${downloading} ${percent}%`);
+        }
+      });
+      close();''', '''      await installer.install(({ installing, percent }) => {
+        if (installing) {
+          const inst = t("update_installing_ellipsis", "Installing…");
+          setLabel(percent === null ? inst : `${inst} ${percent}%`);
+        } else {
+          setLabel(percent === null ? downloading : `${downloading} ${percent}%`);
+        }
+      });
+      installInProgress = false;
+      close();''')
+    replace(prompt, '''      error.textContent = t(
+        "update_homebrew_failed",
+        "The update could not be installed. Try again, or use Nuvio TV Installer."
+      );''', '''      const detail = globalThis.__NUVIO_PS5__ && failure && failure.message
+        ? String(failure.message).trim()
+        : "";
+      error.textContent = detail || t(
+        "update_homebrew_failed",
+        "The update could not be installed. Try again, or download the package from GitHub releases."
+      );''')
+    replace(prompt, '''  const close = () => {
+    const activeDialog = dialog;
+    dialog = null;
+    notifyClosed();
+    activeDialog?.destroy();
+  };''', '''  const close = () => {
+    if (installInProgress && installer && typeof installer.cancel === "function") {
+      void installer.cancel();
+    }
+    const activeDialog = dialog;
+    dialog = null;
+    notifyClosed();
+    activeDialog?.destroy();
+  };''')
+    replace(prompt, '''    onDismiss: () => {
+      dialog = null;
+      notifyClosed();
+    }''', '''    onDismiss: () => {
+      if (installInProgress && installer && typeof installer.cancel === "function") {
+        void installer.cancel();
+      }
+      dialog = null;
+      notifyClosed();
+    }''')
+    replace(prompt, '''        dialog?.setSubtitle(
+          t(
+            "update_homebrew_available",
+            "Install this update through Homebrew Channel. The app closes when it is done."
+          )
+        );''', '''        dialog?.setSubtitle(
+          resolved.subtitle || t(
+            "update_homebrew_available",
+            "Install this update through Homebrew Channel. The app closes when it is done."
+          )
+        );''')
     replace(prompt, '''    subtitle: t(
       "update_installer_required",
       "Use Nuvio TV Installer to update the app on your TV."
@@ -688,10 +1320,9 @@ def patch_nuvio(nuvio):
   padding: 8px 6px 4px;
   margin-left: -6px;
 }
-/* Upstream .performance-constrained applies tizenCardLift scale(1.03) and outer
- * box-shadows to .series-primary-btn/.series-circle-btn (while omitting
- * .series-secondary-btn), making Resume/Play taller and clipping pill edges.
- * Keep uniform inset focus rings and unscaled geometry on Detail controls. */
+/* Keep uniform inset focus rings and unscaled geometry on Detail controls
+ * under .performance-constrained, preserving upstream's double-inset ring
+ * on primary/secondary/circle actions for light themes. */
 .performance-constrained .series-primary-btn.focused,
 .performance-constrained .series-secondary-btn.focused,
 .performance-constrained .series-circle-btn.focused,
@@ -709,7 +1340,11 @@ def patch_nuvio(nuvio):
 }
 .performance-constrained .series-primary-btn.focused,
 .performance-constrained .series-secondary-btn.focused,
-.performance-constrained .series-circle-btn.focused,
+.performance-constrained .series-circle-btn.focused {
+  box-shadow:
+    inset 0 0 0 4px var(--detail-focus-ring, #ffffff),
+    inset 0 0 0 8px var(--bg-color, #0d0d0d) !important;
+}
 .performance-constrained .detail-company-card.focused {
   box-shadow: inset 0 0 0 4px var(--detail-focus-ring, var(--focus-color, #fff)) !important;
 }
@@ -869,12 +1504,9 @@ def patch_nuvio(nuvio):
         'import { Router } from "./routerState.js";',
         'import { Router } from "./routerState.js";\nimport { initPs5Navigation } from "./ps5-navigation.js";')
     replace(navigation/'focusEngine.js', '  init() {', '  init() {\n    initPs5Navigation();')
-    # FocusEngine already forwards keys to these screens. Their extra document
-    # listeners otherwise advance two onboarding steps on one PS5 activation.
-    for name in ('experienceModeSelectionScreen.js', 'essentialAddonSetupScreen.js'):
-        replace(nuvio/'js/ui/screens/onboarding'/name,
-            '    document.addEventListener("keydown", this.onKeyDownBound);',
-            '    if (!globalThis.__NUVIO_PS5__) document.addEventListener("keydown", this.onKeyDownBound);')
+    # Upstream 1.5.x removed the duplicate document keydown listeners on both
+    # onboarding screens; FocusEngine now forwards keys once. Keep layout Back
+    # returning to experience selection on PS5.
     replace(nuvio/'js/ui/screens/onboarding/experienceModeSelectionScreen.js',
         '  async onKeyDown(event) {', '''  consumeBackRequest() {
     if (!globalThis.__NUVIO_PS5__ || this.step !== "layout") return false;
@@ -957,34 +1589,63 @@ def patch_nuvio(nuvio):
         '''  let jsonState = 1;
   const payload = await response.json().catch(() => { jsonState = 0; return null; });
   globalThis.__nuvioPs5TmdbResponse?.(response, payload, jsonState);''')
-    replace(nuvio/'js/core/tmdb/tmdbMetadataServiceMethods-02-fetch-episode-enrichment.js',
-        '''      const url = `${TMDB_BASE_URL}/collection/${encodeURIComponent(String(collectionId))}?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(lang)}`;
-      const response = await fetch(url);
+    # Upstream 1.5.3 routes TMDB collection requests through fetchTmdbJson.
+    replace(nuvio/'js/core/tmdb/tmdbService.js',
+        '''      noteTmdbRequestResult(url, { status: Number(response.status || 0) });
       if (!response.ok) {
-        return [];
+        return null;
       }
-      const data = await response.json();''',
-        '''      const url = `${TMDB_BASE_URL}/collection/${encodeURIComponent(String(collectionId))}?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(lang)}`;
-      const response = await fetch(url);
+      return response.json();''',
+        '''      noteTmdbRequestResult(url, { status: Number(response.status || 0) });
       if (!response.ok) {
         globalThis.__nuvioPs5TmdbResponse?.(response, null, -1);
-        return [];
+        return null;
       }
-      const data = await response.json().catch(error => {
+      const data = await response.json().catch((error) => {
         globalThis.__nuvioPs5TmdbResponse?.(response, null, 0);
         throw error;
       });
-      globalThis.__nuvioPs5TmdbResponse?.(response, data, 1);''')
+      globalThis.__nuvioPs5TmdbResponse?.(response, data, 1);
+      return data;''')
     catalog_order=nuvio/'js/ui/screens/plugin/catalogOrderScreen.js'
-    # Keep reorder actions legible and compact without a remote icon font.
-    for direction in ('up', 'down'):
-        replace(catalog_order,
-            f'              <span class="material-icons" aria-hidden="true">arrow_{direction}ward</span>',
-            f'''              ${{globalThis.__NUVIO_PS5__ ? "Move {direction}" : '<span class="material-icons" aria-hidden="true">arrow_{direction}ward</span>'}}''')
-        replace(catalog_order,
-            f'                    class="catalog-order-action ${{item.canMove{direction.capitalize()} ? "catalog-order-focusable" : "is-disabled"}}"',
-            f'                    aria-label="Move {direction}"\n'+
-            f'                    class="catalog-order-action ${{item.canMove{direction.capitalize()} ? "catalog-order-focusable" : "is-disabled"}}"')
+    # Keep select-and-move reorder controls legible without a remote icon font.
+    lock_svg = (
+        '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/>'
+        '<path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
+    )
+    replace(catalog_order,
+        '<span class="material-icons">lock</span>',
+        f'''${{globalThis.__NUVIO_PS5__ ? '{lock_svg}' : '<span class="material-icons">lock</span>'}}''')
+    replace(catalog_order,
+        '<span class="material-icons" aria-hidden="true">lock</span>',
+        f'''${{globalThis.__NUVIO_PS5__ ? '{lock_svg}' : '<span class="material-icons" aria-hidden="true">lock</span>'}}''')
+    replace(catalog_order,
+        '                    class="catalog-order-action catalog-order-reorder ${reorderLocked ? "is-disabled" : "catalog-order-focusable"}"',
+        '                    aria-label="${isMoving ? escapeHtml(t("common.done", "Done")) : "Move"}"\n'
+        '                    class="catalog-order-action catalog-order-reorder ${reorderLocked ? "is-disabled" : "catalog-order-focusable"}"')
+    replace(catalog_order,
+        '              <span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>',
+        '''              ${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}''')
+    addon_order=nuvio/'js/ui/screens/plugin/addonOrderScreen.js'
+    replace(addon_order,
+        '                    class="catalog-order-action catalog-order-reorder addon-order-focusable"',
+        '                    aria-label="${isMoving ? escapeHtml(t("collections_done", "Done")) : "Move"}"\n'
+        '                    class="catalog-order-action catalog-order-reorder addon-order-focusable"')
+    replace(addon_order,
+        '                  <span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>',
+        '''                  ${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}''')
+    replace(nuvio/'js/ui/screens/settings/settingsIntegrationDetailMdblist.js',
+        '<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>',
+        '''${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}''')
+    collection_editor=nuvio/'js/ui/screens/collection/collectionEditorScreen.js'
+    ce_text=collection_editor.read_text()
+    for icon, ps5_text in (('check', ''), ('reorder', 'Move')):
+        old=f'<span class="material-icons" aria-hidden="true">{icon}</span>'
+        if ce_text.count(old)!=2:
+            raise RuntimeError(f'Pinned collectionEditorScreen {icon} icon changed')
+        ce_text=ce_text.replace(old, f'''${{globalThis.__NUVIO_PS5__ ? "{ps5_text}" : '{old}'}}''')
+    collection_editor.write_text(ce_text)
     detail=nuvio/'js/ui/screens/detail'
     back=detail/'metaDetailsScreenMethods-05-resolve-initial-selected-season.js'
     back.write_text(patch_detail_back(back.read_text()))
@@ -1262,6 +1923,64 @@ def patch_nuvio(nuvio):
       ? "/evo/skip-metadata" + endpoint.search : url;
     const response = await fetch(target, {''')
     app=nuvio/'js/app.js'
+    replace(app, '''const materialIconsStylesheetLoaded = loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.icons);
+void loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.text);''', '''function loadRemoteStylesheetWithRetry(href, onRecovered) {
+  const first = loadRemoteStylesheet(href);
+  if (!globalThis.__NUVIO_PS5__ || typeof window === "undefined") {
+    return first;
+  }
+  first.then((loaded) => {
+    if (loaded) return;
+    let retrying = false;
+    let done = false;
+    let timer = null;
+    const delays = [3000, 8000, 15000];
+    let step = 0;
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      window.removeEventListener("online", attempt);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+    const removeFailed = () => {
+      try {
+        document.querySelectorAll('link[rel="stylesheet"]').forEach((node) => {
+          if (node.href === href && !node.sheet) node.remove();
+        });
+      } catch (_) {}
+    };
+    const attempt = () => {
+      if (done || retrying) return;
+      retrying = true;
+      removeFailed();
+      loadRemoteStylesheet(href).then((ok) => {
+        retrying = false;
+        if (ok) {
+          done = true;
+          cleanup();
+          onRecovered?.();
+        } else if (step < delays.length) {
+          timer = setTimeout(attempt, delays[step++]);
+        }
+      });
+    };
+    const onVisible = () => {
+      if (!document.hidden) attempt();
+    };
+    window.addEventListener("online", attempt);
+    document.addEventListener("visibilitychange", onVisible);
+    timer = setTimeout(attempt, delays[step++]);
+  });
+  return first;
+}
+
+const materialIconsStylesheetLoaded = loadRemoteStylesheetWithRetry(REMOTE_FONT_STYLESHEETS.icons, () => {
+  try {
+    document.fonts?.load?.('24px "Material Icons"', "home")?.then(() => {
+      document.documentElement.classList.add("material-icons-ready");
+    }).catch(() => {});
+  } catch (_) {}
+});
+void loadRemoteStylesheetWithRetry(REMOTE_FONT_STYLESHEETS.text);''')
     replace(app, 'let hasSelectedProfileThisSession = false;',
         'let hasSelectedProfileThisSession = false;\n' +
         (Path(__file__).parent/'ps5-resume.js').read_text() + '\n' +
@@ -1501,16 +2220,17 @@ def fix_playback_handoff(source):
     end = "encodeURIComponent(good));}"
     if source.count(old) != 1 or source.count(end) != 1:
         raise RuntimeError('Pinned playback handoff anchors changed')
-    new = ('" function go(t){if(done)return;done=1;function play(skip){if(skip===null)return;var back=good,start=0,session=\'\',next=\'\';"\n'
+    new = ('" function go(t){if(done)return;done=1;var reset=function(){done=0;if(typeof sent!==\'undefined\')sent=0;};function play(skip){if(skip===null){reset();return;}var back=good,start=0,session=\'\',next=\'\';"\n'
            '" if(NUVIO){if(window.__nuvioSavePlaybackReturn)session=window.__nuvioSavePlaybackReturn()||\'\';"\n'
            '" if(window.__nuvioPlaybackNextPolicy)next=window.__nuvioPlaybackNextPolicy(session);"\n'
            '" if(window.__nuvioPlaybackStartSeconds)start=window.__nuvioPlaybackStartSeconds();"\n'
-           '" var ret=new URL(good,location.href);ret.searchParams.set(\\"nuvioPlaybackReturn\\",\\"1\\");back=ret.href;}saveNow(1);function launch(){"')
+           '" var ret=new URL(good,location.href);ret.searchParams.set(\\"nuvioPlaybackReturn\\",\\"1\\");back=ret.href;}saveNow(1);function launch(){var fp="')
     return source.replace(old, new).replace(end,
-        "encodeURIComponent(back)+'&start='+encodeURIComponent(start)+'&session='+encodeURIComponent(session)+'&skip='+encodeURIComponent(skip||'')+'&next='+encodeURIComponent(next));}"
-        "if(NUVIO&&window.__nuvioSendPresentation){window.__nuvioSendPresentation(session).then(function(ok){if(ok)launch();else done=0;},function(){done=0;});}else launch();}"
+        "encodeURIComponent(back)+'&start='+encodeURIComponent(start)+'&session='+encodeURIComponent(session)+'&skip='+encodeURIComponent(skip||'')+'&next='+encodeURIComponent(next));"
+        "if(fp&&typeof fp.then==='function')fp.then(function(r){if(r&&r.ok===false)reset();},reset);}"
+        "if(NUVIO&&window.__nuvioSendPresentation){window.__nuvioSendPresentation(session).then(function(ok){if(ok)launch();else reset();},reset);}else launch();}"
         "if(NUVIO){Promise.all([window.__nuvioPlaybackSkipSegments?window.__nuvioPlaybackSkipSegments():Promise.resolve(''),"
-        "window.__nuvioPreparePresentation?window.__nuvioPreparePresentation():Promise.resolve(true)]).then(function(v){if(v[1]!==null)play(v[0]);},function(){done=0;});}else play('');}")
+        "window.__nuvioPreparePresentation?window.__nuvioPreparePresentation():Promise.resolve(true)]).then(function(v){if(v[1]!==null)play(v[0]);else reset();},reset);}else play('');}")
 
 
 def patch_playback_start(app):
@@ -1556,22 +2276,10 @@ def patch_stream_selection(nuvio):
     """Keep the selected stream across incremental source ordering and completion."""
     stream = nuvio/'js/ui/screens/stream'
     render = stream/'streamScreenMethods-09-render.js'
-    # PS5 keeps the focused source even when it is the first result. Upstream
-    # follows newly arriving sources until the user moves on other platforms.
+    # Upstream 1.5.1 (#1848) retains the focused source across eager and
+    # virtualized re-renders once moved. PS5 also holds row 0 before movement.
     replace(render, 'const holdFirstResult = this.focusState?.zone === "card"',
         'const holdFirstResult = !globalThis.__NUVIO_PS5__ && this.focusState?.zone === "card"')
-    replace(render, '''      const previousFocusedKey =
-        previousVirtualModel &&''', '''      const previousStreams = this.renderedStreamListStreams || [];
-      const previousKeys = previousVirtualModel?.keys || this.getStreamVirtualKeys(
-        this.addonFilter === "all" ? previousStreams : previousStreams.filter((s) => s.addonName === this.addonFilter)
-      );
-      const previousFocusedKey =
-        this.focusState?.zone === "card" &&''')
-    replace(render, '''        previousFocusedIndex < previousVirtualModel.keys.length
-          ? previousVirtualModel.keys[previousFocusedIndex]''', '''        previousFocusedIndex < previousKeys.length
-          ? previousKeys[previousFocusedIndex]''')
-    replace(render, '      if (virtualizedStreamList && previousFocusedKey && !holdFirstResult && !this.streamVirtualFocusReset) {',
-        '      if (previousFocusedKey && !holdFirstResult && !this.streamVirtualFocusReset) {')
     load = stream/'streamScreenMethods-04-load-streams.js'
     # Upstream now reads row before index. Do not replace the user's selection
     # with preferredStreamId at aggregate completion.

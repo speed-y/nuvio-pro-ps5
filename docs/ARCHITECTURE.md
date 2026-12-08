@@ -56,11 +56,12 @@ The old upstream identity is `PPSA99997`. Historical evidence retains that ident
 patches show changes to upstream files. The adapters also copy the loading
 artwork and the RML assets. The patches alone do not perform the full build.
 
-The browser UI uses Nuvio TV 1.4.4. EVO remains pinned to v0.13.5 with the existing native patches.
-Upstream now supplies nullable collection-rating normalization, manual source selection and series-wide stream preference lookup.
-PS5 adapters retain focused stream identity during incremental loading and defer preference writes until native playback succeeds.
-The adapters disable the new stream-link cache on PS5. Stream reuse still matches fresh addon results instead of storing signed URLs or headers.
-Onboarding keys pass through the existing focus engine once. Layout Back returns to experience selection.
+The browser UI uses Nuvio TV 1.5.6. EVO remains pinned to v0.13.5 with the existing native patches.
+Upstream now supplies nullable collection-rating normalization, manual source selection, series-wide stream preference lookup and eager stream-list focus retention.
+Upstream also removed duplicate onboarding key listeners and checks subtitle addon prefixes against resolved canonical IDs.
+PS5 adapters retain initial row-0 stream focus, skip browser OpenSubtitles range probes and defer preference writes until native playback succeeds.
+The adapters disable the stream-link cache on PS5. Stream reuse still matches fresh addon results instead of storing signed URLs or headers.
+Layout Back returns to experience selection on PS5.
 
 `scripts/native_skin.py` applies Nuvio's 1.3.11 player palette, bottom metadata and timeline to the native homebrew-ui renderer and RML fallback.
 It preserves native controller actions, playback state, subtitle styles, skip prompts, next-episode policy and clock visibility.
@@ -490,6 +491,17 @@ The browser subtitle loader shares matching in-flight discovery across initial m
 Its PS5 request tokens remain monotonic across remounts, so older lookups cannot overwrite a newer mount's candidates.
 The handoff checks mount identity as well as route, profile and source before transferring candidates.
 The four-second discovery limit can still exclude slower responses.
+
+## In-app self-update
+
+When the update check finds a newer `speed-y/nuvio-pro-ps5` release with a SHA-256 digest on `PPSA99996.zip`, the update prompt offers an Install button on PS5.
+`scripts/ps5-self-update.c` launches `/app0/self-updater.elf` through the loopback ELF loader on port 9021 and half-closes the transfer so older and newer loaders both start the helper.
+The helper reads a one-time loopback port and nonce from `/data/evoplayer/self-update.rendezvous`, connects back to the app, and receives the release ZIP over the `PSU1` stream.
+The helper verifies the SHA-256 digest, checks ZIP paths and symlinks, unpacks onto the same drive with `0777` permissions, and verifies `sce_sys/param.json` before reporting `staged`.
+After the browser flushes storage and sends `apply`, EVO drains the GPU and exits cleanly.
+The helper waits for `/mnt/sandbox/PPSA99996_*` to disappear and swaps the replaced entries atomically, rolling back on error.
+It then refreshes ShadowMountPlus metadata and any matching ProsperoStore receipt and posts a system notification.
+In-app self-update on firmware 12.70 remains a pending console check.
 
 ## Release layout
 

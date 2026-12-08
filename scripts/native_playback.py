@@ -113,10 +113,30 @@ void *audio_output_thread(void *arg);''')
         '''    m_resumeBaseOffset = targetSeconds;
     resume_base_offset_seconds = targetSeconds;
 
-    int64_t targetUs''',
+    int64_t targetUs = static_cast<int64_t>(targetSeconds * 1000000.0);
+    if (!prospero_request_inplace_seek(targetSeconds, 0)) {
+        /* Refused: nothing will run the seek, so nothing would ever restart the
+         * clock a scrub paused. Carry on playing where we are instead. */
+        evo_boot_log("seek: request to %.1fs refused - resuming", targetSeconds);
+        pp_playback_resume(&g_pp_pb);
+        return;
+    }
+    pp_playback_notify_seek_begin(&g_pp_pb, targetUs);''',
         '''    // The demuxer publishes the base only after a successful seek.
     // A refused request or worker timeout must retain the measured position.
-    int64_t targetUs''')
+    // An accepted in-place seek resumes the engine (restore_paused=0), so keep
+    // the playback FSM aligned with Playing; a refused seek while paused must
+    // leave the clock paused.
+    const bool wasPaused = isPaused();
+    int64_t targetUs = static_cast<int64_t>(targetSeconds * 1000000.0);
+    if (!prospero_request_inplace_seek(targetSeconds, 0)) {
+        evo_boot_log("seek: request to %.1fs refused - %s", targetSeconds,
+            wasPaused ? "staying paused" : "resuming");
+        if (!wasPaused) pp_playback_resume(&g_pp_pb);
+        return;
+    }
+    if (wasPaused) m_playbackFsm.postEvent(PlaybackEvent::Play);
+    pp_playback_notify_seek_begin(&g_pp_pb, targetUs);''')
     patch_worker_start(app)
     patch_track_reopen(app)
 

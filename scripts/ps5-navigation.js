@@ -494,6 +494,15 @@ export function initPs5Navigation() {
         if (!Number.isInteger(next.options) || !Number.isInteger(next.menu)) { previous = null; return; }
         if (next.remoteMenu === 1) noteRemoteMenu();
         if (previous) {
+          const controllerEdge = next.menu !== previous.menu ||
+            next.options !== previous.options ||
+            (Number.isInteger(next.navigation) && Number.isInteger(previous.navigation) &&
+              next.navigation !== previous.navigation) ||
+            (Number.isInteger(next.keyboard) && Number.isInteger(previous.keyboard) &&
+              next.keyboard !== previous.keyboard);
+          if (controllerEdge && window.__nuvioNoteInput) {
+            window.__nuvioNoteInput('controller', performance.now());
+          }
           if (next.menu !== previous.menu) window.dispatchEvent(new Event('nuvio:controller-menu'));
           if (next.options !== previous.options) window.dispatchEvent(new Event('nuvio:options'));
           if (Number.isInteger(next.navigation) && Number.isInteger(previous.navigation) &&

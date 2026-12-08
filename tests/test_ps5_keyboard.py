@@ -194,8 +194,9 @@ catalogRepository.getCatalog = async options => {
         if not chrome:
             self.skipTest('Chromium unavailable')
         strip = lambda text: re.sub(r'^import .*?;\s*$', '', text, flags=re.M).replace('export ', '')
+        input_device = strip((ROOT/'scripts/input-device.js').read_text())
         script = harness.replace('__DIALOG__', strip(frontend_file('js/ui/components/nuvioDialog.js')))
-        script = script.replace('__KEYBOARD__', strip((ROOT/'scripts/ps5-text-input.js').read_text()))
+        script = script.replace('__KEYBOARD__', input_device + '\n' + strip((ROOT/'scripts/ps5-text-input.js').read_text()))
         with tempfile.TemporaryDirectory() as tmp:
             page = Path(tmp)/'keyboard.html'
             page.write_text('<!doctype html><meta charset="utf-8"><main><input id="searchInput" value="Old"></main>'
@@ -246,8 +247,9 @@ assert(shown.content.textContent.includes('Visual viewport: unavailable'));
             self.skipTest('Built CSS bundle unavailable')
         from scripts import polish
         strip = lambda text: re.sub(r'^import .*?;\s*$', '', text, flags=re.M).replace('export ', '')
+        input_device = strip((ROOT/'scripts/input-device.js').read_text())
         navigation = strip((ROOT/'scripts/ps5-navigation.js').read_text())
-        text_input = strip((ROOT/'scripts/ps5-text-input.js').read_text())
+        text_input = input_device + '\n' + strip((ROOT/'scripts/ps5-text-input.js').read_text())
         shared_keys = strip(polish.patch_pin_shared_keys(frontend_file('js/platform/sharedKeys.js')))
         pin_render = strip(polish.patch_pin_render_overlay(frontend_file('js/core/profile/profileSelectionScreenMethods-03-render-pin-overlay.js')))
         pin_input = strip(polish.patch_pin_submit_keydown(frontend_file('js/core/profile/profileSelectionScreenMethods-06-submit-completed-pin.js')))
@@ -387,7 +389,8 @@ const key = (k, keyCode, target = document.querySelector('.profile-pin-key.focus
         if not css_file.exists():
             self.skipTest('Built CSS bundle unavailable')
         strip = lambda text: re.sub(r'^import .*?;\s*$', '', text, flags=re.M).replace('export ', '')
-        text_input = strip((ROOT/'scripts/ps5-text-input.js').read_text())
+        input_device = strip((ROOT/'scripts/input-device.js').read_text())
+        text_input = input_device + '\n' + strip((ROOT/'scripts/ps5-text-input.js').read_text())
         navigation = strip((ROOT/'scripts/ps5-navigation.js').read_text())
         harness = f'''
 globalThis.__NUVIO_PS5__ = true;
@@ -503,7 +506,8 @@ const pause = () => new Promise(r => setTimeout(r, 80));
         if not css_file.exists():
             self.skipTest('Built CSS bundle unavailable')
         strip = lambda text: re.sub(r'^import .*?;\s*$', '', text, flags=re.M).replace('export ', '')
-        text_input = strip((ROOT/'scripts/ps5-text-input.js').read_text())
+        input_device = strip((ROOT/'scripts/input-device.js').read_text())
+        text_input = input_device + '\n' + strip((ROOT/'scripts/ps5-text-input.js').read_text())
         navigation = strip((ROOT/'scripts/ps5-navigation.js').read_text())
         harness = f'''
 globalThis.__NUVIO_PS5__ = true;

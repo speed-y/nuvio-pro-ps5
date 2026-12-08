@@ -1,3 +1,11 @@
+bool PlayerScreen::nextEpisodeCardVisible(uint64_t now) const
+{
+    if (!m_nextEpisodeState || m_nextEpisodeState >= 1000) return false;
+    if (!evo_webui_presentation()->active) return true;
+    return m_osdVisibilityAlpha > 0 &&
+        !(m_nuvioEndSuggestionSince && now - m_nuvioEndSuggestionSince >= 10000);
+}
+
 void PlayerScreen::updateNuvioPresentation(uint64_t now)
 {
     auto playback = Application::getInstance().getPlaybackController();
@@ -44,6 +52,18 @@ void PlayerScreen::updateNuvioPresentation(uint64_t now)
     if (m_osdVisibilityAlpha <= 0 ||
         (m_nuvioEndSuggestionSince && now - m_nuvioEndSuggestionSince >= 10000))
         m_nuvioView.recommendation = 0;
+    // Wake controls once when a next-episode or post-play recommendation card
+    // first activates during hands-off playback, holding for up to 10 seconds
+    // so fillNuvioPresentation() does not hide it behind chrome_hidden.
+    const int suggestionKind = (m_nextEpisodeState != 0 && m_nextEpisodeState < 1000) ? 1 :
+        !m_nuvioRecommendation.empty() ? 2 : 0;
+    if (suggestionKind != 0 && suggestionKind != m_nuvioEndSuggestionKind) {
+        m_controlsLastUsedMs = now;
+        m_nuvioEndSuggestionHoldUntil = now + 10000;
+    } else if (suggestionKind == 0) {
+        m_nuvioEndSuggestionHoldUntil = 0;
+    }
+    m_nuvioEndSuggestionKind = suggestionKind;
 }
 
 void PlayerScreen::fillNuvioPresentation(evo_playback_osd_params_t &p)

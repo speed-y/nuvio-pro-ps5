@@ -1,19 +1,25 @@
-// Pinned NuvioTVSmart c1d2e507: focus restoration and completion excerpts.
+// Pinned NuvioTVSmart f29dda32: focus restoration and completion excerpts.
 function renderSelection() {
       const previousVirtualModel = this.streamVirtualized ? this.streamVirtualModel : null;
       const previousFocusedIndex = Number(this.focusState?.row);
       const holdFirstResult = this.focusState?.zone === "card" && previousFocusedIndex === 0 && !this.streamUserMovedFocus;
+      const previousFocusStreams = !previousVirtualModel && this.focusState?.zone === "card" ? this.renderedStreamFocusStreams : null;
+      const previousFocusKeys = previousVirtualModel
+        ? previousVirtualModel.keys
+        : previousFocusStreams?.length
+          ? this.getStreamVirtualKeys(previousFocusStreams)
+          : null;
       const previousFocusedKey =
-        previousVirtualModel &&
+        Array.isArray(previousFocusKeys) &&
         Number.isInteger(previousFocusedIndex) &&
         previousFocusedIndex >= 0 &&
-        previousFocusedIndex < previousVirtualModel.keys.length
-          ? previousVirtualModel.keys[previousFocusedIndex]
+        previousFocusedIndex < previousFocusKeys.length
+          ? previousFocusKeys[previousFocusedIndex]
           : "";
       const filtered = this.getFilteredStreams();
       const allStreams = this.getFilteredStreams("all");
       const virtualizedStreamList = Boolean(this.shouldUseStreamVirtualization(allStreams) && filtered.length);
-      if (virtualizedStreamList && previousFocusedKey && !holdFirstResult && !this.streamVirtualFocusReset) {
+      if (filtered.length && previousFocusedKey && !holdFirstResult && !this.streamVirtualFocusReset) {
         const nextKeys = this.getStreamVirtualKeys(filtered);
         const nextFocusedIndex = nextKeys.indexOf(previousFocusedKey);
         if (nextFocusedIndex >= 0) {
@@ -25,6 +31,7 @@ function renderSelection() {
           };
         }
       }
+      this.renderedStreamFocusStreams = filtered;
 }
 function completeSelection() {
         if (this.streams.length) {

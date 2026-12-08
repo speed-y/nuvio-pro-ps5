@@ -40,3 +40,49 @@ console.log("ok");
             path.unlink(missing_ok=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('ok', result.stdout)
+
+    def test_dualsense_shared_keys_never_switch_web_hints_to_remote(self):
+        script = r'''
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+import { createInputDevice, noteInputDevice } from "../scripts/input-device.js";
+
+const listeners = [];
+let now = 1000;
+const state = createInputDevice(0);
+const win = {
+  addEventListener(type, fn) { if (type === "keydown") listeners.push(fn); },
+  __nuvioNoteInput(source, ts) { noteInputDevice(state, source, ts); }
+};
+const ctx = vm.createContext({
+  window: win,
+  document: { addEventListener() {} },
+  navigator: {},
+  performance: { now: () => now }
+});
+vm.runInContext(fs.readFileSync("scripts/ps5-input.js", "utf8"), ctx);
+const send = (ev) => listeners.forEach((fn) => fn(ev));
+// DualSense D-pad, X (synthetic Enter), Circle and F1-F8 must stay on controller hints.
+for (const key of ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Enter", "Escape", "Backspace"]) {
+  send({ isTrusted: true, repeat: false, key, keyCode: 0 });
+  assert.equal(state.device, "controller", key + " switched to remote");
+}
+send({ isTrusted: false, repeat: false, key: "MediaPlayPause", keyCode: 0 });
+assert.equal(state.device, "controller", "synthetic media key switched to remote");
+// Trusted remote-only keys switch to remote; DualSense F2 switches back after debounce.
+send({ isTrusted: true, repeat: false, key: "MediaPlayPause", keyCode: 0 });
+assert.equal(state.device, "remote");
+now = 1300;
+send({ isTrusted: true, repeat: false, key: "F2", keyCode: 113 });
+assert.equal(state.device, "controller");
+console.log("ok");
+'''
+        path = ROOT / 'tests' / '_input_device_web_check.mjs'
+        path.write_text(script)
+        try:
+            result = subprocess.run(['node', str(path)], cwd=ROOT, capture_output=True, text=True, timeout=20)
+        finally:
+            path.unlink(missing_ok=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('ok', result.stdout)

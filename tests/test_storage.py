@@ -61,7 +61,10 @@ function boot(options={}) {
   setRequestHeader(){}
   send(body){
    if(this.method==='GET'){
-    this.status=options.getStatus??200;
+    const seq=options.getStatuses;
+    const status=Array.isArray(seq)?(seq.length?seq.shift():200):(options.getStatus??200);
+    if(status==='throw')throw Error('network');
+    this.status=status;
     this.responseText=options.response??disk;return;
    }
    posts.push(body);
@@ -195,6 +198,149 @@ for(const options of [{restored:true,initialReadFailure:'length'},
  h.tick();h.hide();h.flush();assert.deepEqual(h.attempted(),[]);assert.deepEqual(h.disk(),seed);
 }
 ''')
+
+    def test_restore_retries_transient_failures_and_recovers_empty_local_storage(self):
+        self.run_js(r'''
+// Transient 503/network errors on Rest Mode wake recover within retries.
+const recovered=boot({initial:{},getStatuses:[503,'throw',200]});
+assert.equal(recovered.localStorage.getItem('activeProfileId'),'synthetic-profile');
+recovered.localStorage.setItem('activeProfileId','updated');
+recovered.tick();recovered.flush();
+assert.equal(recovered.disk().activeProfileId,'updated');
+// Even if sessionStorage kept __evoRestored across wake, an empty localStorage restores.
+const woke=boot({restored:true,initial:{},saved:seed});
+assert.equal(woke.localStorage.getItem('activeProfileId'),'synthetic-profile');
+''')
+
+    def test_serve_storage_backup_validation_and_error_codes(self):
+        import tarfile, tempfile
+        root = Path(__file__).resolve().parents[1]
+        pin = next(p for p in json.loads((root / 'deps.lock').read_text())['artifacts']
+                   if p['id'] == 'evo-player-nuvio-source')
+        archive = root / '.cache' / pin['cache_file']
+        if not archive.exists():
+            self.skipTest('Pinned EVO source archive absent')
+        compiler = shutil.which('gcc') or shutil.which('clang') or shutil.which('cc')
+        if not compiler:
+            self.skipTest('C compiler unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with tarfile.open(archive) as tar:
+                for member in tar.getmembers():
+                    if member.name.endswith('/cJSON.c') or member.name.endswith('/cJSON.h'):
+                        (tmp_path / Path(member.name).name).write_bytes(tar.extractfile(member).read())
+            probe = tmp_path / 'storage_probe.c'
+            probe.write_text(r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "cJSON.h"
+
+#define STORE_MAX (4u * 1024u * 1024u)
+static pthread_mutex_t s_store_mx = PTHREAD_MUTEX_INITIALIZER;
+static char s_store_path[512];
+static char s_data_dir[256];
+static char s_last_status[64];
+static char s_last_body[4096];
+static size_t s_last_len;
+
+static void tlog(const char *fmt, ...) { (void)fmt; }
+static const char *evo_data_path(const char *leaf) {
+    static char buf[512];
+    snprintf(buf, sizeof buf, "%s/%.200s", s_data_dir, leaf);
+    return buf;
+}
+static void evo_mkdir(const char *path) { (void)mkdir(path, 0755); }
+static void respond(int fd, const char *status, const char *type, const char *body, size_t len) {
+    (void)fd; (void)type;
+    snprintf(s_last_status, sizeof s_last_status, "%s", status);
+    s_last_len = len < sizeof s_last_body - 1 ? len : sizeof s_last_body - 1;
+    if (s_last_len) memcpy(s_last_body, body, s_last_len);
+    s_last_body[s_last_len] = '\0';
+}
+static long parse_long(const char *s) { return strtol(s, NULL, 10); }
+static int header_value(const char *buf, size_t hl, const char *name, char *out, size_t cap) {
+    size_t nl = strlen(name);
+    const char *p = strstr(buf, "\r\n");
+    while (p && (size_t)(p - buf) + 2 < hl) {
+        p += 2;
+        if (!strncasecmp(p, name, nl) && p[nl] == ':') {
+            const char *v = p + nl + 1;
+            while (*v == ' ') v++;
+            const char *e = strstr(v, "\r\n");
+            size_t l = e ? (size_t)(e - v) : strlen(v);
+            if (l >= cap) l = cap - 1;
+            memcpy(out, v, l);
+            out[l] = '\0';
+            return 1;
+        }
+        p = strstr(p, "\r\n");
+    }
+    return 0;
+}
+''' + polish.WEBUI_STORAGE_C + r'''
+static void call_post(const char *body) {
+    char req[4096];
+    int hl = snprintf(req, sizeof req,
+        "POST /evo/storage HTTP/1.1\r\nContent-Length: %zu\r\n\r\n", strlen(body));
+    memcpy(req + hl, body, strlen(body));
+    serve_storage(-1, "POST", req, (size_t)hl + strlen(body), (size_t)hl);
+}
+static void call_get(void) {
+    char req[] = "GET /evo/storage HTTP/1.1\r\n\r\n";
+    serve_storage(-1, "GET", req, strlen(req), strlen(req));
+}
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    snprintf(s_data_dir, sizeof s_data_dir, "%s", argv[1]);
+    // 1. Unset s_store_path returns 503, never 200 {}.
+    s_store_path[0] = '\0';
+    call_get();
+    assert(strncmp(s_last_status, "503", 3) == 0);
+    // 2. Genuine ENOENT of both primary and backup returns 200 {}.
+    snprintf(s_store_path, sizeof s_store_path, "%s/webui/local_8765.json", s_data_dir);
+    call_get();
+    assert(strncmp(s_last_status, "200", 3) == 0 && strcmp(s_last_body, "{}") == 0);
+    // 3. Valid POST writes both primary and .bak.
+    const char *good = "{\"activeProfileId\":\"real-profile\",\"theme\":\"dark\"}";
+    call_post(good);
+    assert(strncmp(s_last_status, "204", 3) == 0);
+    call_get();
+    assert(strncmp(s_last_status, "200", 3) == 0 && strcmp(s_last_body, good) == 0);
+    // 4. Invalid JSON POST returns 400 and preserves disk.
+    call_post("{truncated");
+    assert(strncmp(s_last_status, "400", 3) == 0);
+    call_get();
+    assert(strncmp(s_last_status, "200", 3) == 0 && strcmp(s_last_body, good) == 0);
+    // 5. Truncated/0-byte primary falls back to .bak cleanly.
+    FILE *f = fopen(s_store_path, "wb");
+    assert(f); fclose(f);
+    call_get();
+    assert(strncmp(s_last_status, "200", 3) == 0 && strcmp(s_last_body, good) == 0);
+    // 6. Corrupt primary AND corrupt .bak returns 500, NEVER 200 {}!
+    char bak[520];
+    snprintf(bak, sizeof bak, "%s.bak", s_store_path);
+    f = fopen(bak, "wb");
+    assert(f); fputs("{broken", f); fclose(f);
+    call_get();
+    assert(strncmp(s_last_status, "500", 3) == 0);
+    return 0;
+}
+''')
+            binary = tmp_path / 'storage_probe'
+            subprocess.run([compiler, '-std=c11', '-Wall', '-Wextra', '-Werror',
+                            '-I', str(tmp_path), str(probe), str(tmp_path / 'cJSON.c'),
+                            '-lpthread', '-o', str(binary)], check=True, timeout=30)
+            subprocess.run([str(binary), str(tmp_path)], check=True, timeout=10)
 
 
 if __name__ == '__main__':

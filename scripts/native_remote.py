@@ -269,6 +269,8 @@ class NuvioTvRemote {
     bool sawMenu = false;
     uint32_t trackedButtons = 0;
     uint8_t trackedCode = 0;
+    uint32_t suppressButtons = 0;
+    uint8_t suppressCode = 0;
 
     void detach() {
         if (owned && handle > 0) scePadClose(handle);
@@ -413,12 +415,16 @@ class NuvioTvRemote {
             if (learn) saveBind(bindCode, act);
             menuOpen = false;
             toast_dismiss();
-            if (act == ActChapters) { openChapters = true; return previous = 0; }
             if (act == ActMenu) { openMenu(); return previous = 0; }
+            suppressButtons = basic & Cross;
+            suppressCode = (code == 13) ? code : 0;
+            if (act == ActChapters) { openChapters = true; return previous = 0; }
             return previous = maskFor(act);
         }
         if (back) {
             menuOpen = false;
+            suppressButtons = basic & Circle;
+            suppressCode = (code == 15 || code == 43) ? code : 0;
             toast_dismiss();
             return previous = 0;
         }
@@ -450,10 +456,19 @@ public:
         if (menuOpen || learn) toast_dismiss();
         menuOpen = false;
         holdingMenu = false;
+        openChapters = false;
+        suppressButtons = 0;
+        suppressCode = 0;
         waitNeutral = true;
     }
 
-    void applyPlayer() {
+    void applyPlayer(bool allow = true) {
+        if (!allow) {
+            openChapters = false;
+            seekPercent = -1;
+            transport = 0;
+            return;
+        }
         auto *playback = evo::Application::getInstance().getPlaybackController();
         if (openChapters) {
             openChapters = false;
@@ -481,7 +496,7 @@ public:
         }
     }
 
-    uint32_t poll(bool browserOwnsInput, bool player, uint64_t now) {
+    uint32_t poll(bool browserOwnsInput, bool player, uint64_t now, bool modal = false) {
         hadPress = false;
         if (browserOwnsInput) {
             shutdown();
@@ -524,13 +539,33 @@ public:
             if (!basic && !code) waitNeutral = false;
             trackedButtons = 0;
             trackedCode = 0;
+            suppressButtons = 0;
+            suppressCode = 0;
             return previous = 0;
         }
-        hadPress = ((basic & ~trackedButtons) != 0) || (code != 0 && code != trackedCode);
+        if (suppressButtons) {
+            if (basic & suppressButtons) basic &= ~suppressButtons;
+            else suppressButtons = 0;
+        }
+        uint8_t activeCode = code;
+        if (suppressCode) {
+            if (code == suppressCode) activeCode = 0;
+            else suppressCode = 0;
+        }
+        const uint8_t prevCode = trackedCode;
+        const bool codeEdge = activeCode != 0 && activeCode != prevCode;
+        hadPress = ((basic & ~trackedButtons) != 0) || codeEdge;
         trackedButtons = basic;
-        trackedCode = code;
-        const bool menuKey = code == 18 || code == 13 || (state.buttons & (Options | Cross));
-        if (player && menuKey && !menuOpen) {
+        trackedCode = activeCode;
+        if (menuOpen && (!player || modal)) {
+            menuOpen = false;
+            toast_dismiss();
+            suppressButtons = basic;
+            suppressCode = activeCode;
+            return previous = 0;
+        }
+        const bool menuKey = activeCode == 18 || activeCode == 13 || (basic & (Options | Cross));
+        if (player && !modal && menuKey && !menuOpen) {
             if (!holdingMenu) { holdingMenu = true; menuDownAt = now; }
             if (now - menuDownAt >= 700) {
                 openMenu();
@@ -541,23 +576,23 @@ public:
             holdingMenu = false;
         }
         uint8_t act = 0, arg = 0, playerOnly = 1;
-        if (code < 46) {
-            act = kKeys[code].act;
-            arg = kKeys[code].arg;
-            playerOnly = kKeys[code].player;
+        if (activeCode < 46) {
+            act = kKeys[activeCode].act;
+            arg = kKeys[activeCode].arg;
+            playerOnly = kKeys[activeCode].player;
         }
-        if (saved[code].used) {
-            act = saved[code].act;
-            arg = saved[code].arg;
-            playerOnly = saved[code].player;
+        if (saved[activeCode].used) {
+            act = saved[activeCode].act;
+            arg = saved[activeCode].arg;
+            playerOnly = saved[activeCode].player;
         }
-        if (player && act == ActMenu) openMenu();
-        if (menuOpen) return menuFrame(code, basic);
+        if (player && !modal && act == ActMenu && codeEdge) openMenu();
+        if (menuOpen) return menuFrame(activeCode, basic);
         if (!playerOnly || player) {
-            if (act == ActPlay) transport = 1;
-            else if (act == ActPause) transport = 2;
-            else if (act == ActSeek) seekPercent = arg;
-            else if (act == ActChapters) openChapters = true;
+            if (act == ActPlay) { if (codeEdge) transport = 1; }
+            else if (act == ActPause) { if (codeEdge) transport = 2; }
+            else if (act == ActSeek) { if (codeEdge) seekPercent = arg; }
+            else if (act == ActChapters) { if (codeEdge) openChapters = true; }
             else basic |= maskFor(act);
         }
         return previous = basic;
@@ -582,11 +617,13 @@ extern "C" int nuvio_remote_menu_seen(void) { return s_nuvioRemote.menuSeen() ? 
 
 INPUT_GATE = '''        // Read the remote independently, even without a DualSense handle.
         const uint32_t previousRemote = s_nuvioRemote.buttons();
+        const bool playerScreen = !evo_keyboard_is_open() && m_screenManager &&
+            m_screenManager->getCurrentScreenId() == ScreenId::Player;
+        const bool stillWatching = playerScreen &&
+            static_cast<PlayerScreen*>(m_screenManager->getCurrentScreen())->isStillWatching();
         const uint32_t remoteButtons = s_nuvioRemote.poll(evo_webui_active(),
-            !evo_keyboard_is_open() && m_screenManager &&
-                m_screenManager->getCurrentScreenId() == ScreenId::Player,
-            static_cast<uint64_t>(now_ms()));
-        s_nuvioRemote.applyPlayer();
+            playerScreen, static_cast<uint64_t>(now_ms()), stillWatching);
+        s_nuvioRemote.applyPlayer(playerScreen && !stillWatching);
         const bool controllerRead = m_padHandle >= 0 && scePadReadState(m_padHandle, &padData) == 0;
         static uint32_t lastController = 0;
         static uint64_t glyphBlock = 0;

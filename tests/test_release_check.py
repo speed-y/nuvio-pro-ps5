@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import polish
 
-FIXTURE = ROOT / 'tests/fixtures/nuvio-1.4.4'
+FIXTURE = ROOT / 'tests/fixtures/nuvio-1.5.6'
 
 
 class ReleaseCheckTests(unittest.TestCase):
@@ -42,16 +42,75 @@ const releases = [
       browser_download_url: "https://github.com/speed-y/nuvio-pro-ps5/releases/download/v0.2.0-alpha.8/nuvio-pro-ps5-0.2.0-alpha.8.zip" }] },
   { draft: false, prerelease: true, tag_name: "v0.2.0-alpha.9", name: "Nuvio Pro v0.2.0-alpha.9",
     html_url: "https://github.com/speed-y/nuvio-pro-ps5/releases/tag/v0.2.0-alpha.9",
-    assets: [{ name: "nuvio-pro-ps5-0.2.0-alpha.9.zip",
-      browser_download_url: "https://github.com/speed-y/nuvio-pro-ps5/releases/download/v0.2.0-alpha.9/nuvio-pro-ps5-0.2.0-alpha.9.zip" }] }
+    assets: [
+      { name: "nuvio-pro-ps5-0.2.0-alpha.9.zip",
+        browser_download_url: "https://github.com/speed-y/nuvio-pro-ps5/releases/download/v0.2.0-alpha.9/nuvio-pro-ps5-0.2.0-alpha.9.zip" },
+      { name: "PPSA99996.zip",
+        size: 52428800,
+        digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        browser_download_url: "https://github.com/speed-y/nuvio-pro-ps5/releases/download/v0.2.0-alpha.9/PPSA99996.zip" }
+    ] }
 ];
 if (chooseNewestRelease(releases, "0.2.0-alpha.9") !== null) throw new Error("current tag prompted");
 const next = chooseNewestRelease(releases, "0.2.0-alpha.8");
 if (next.tag !== "0.2.0-alpha.9") throw new Error(next.tag);
 if (!next.downloadUrl.endsWith("nuvio-pro-ps5-0.2.0-alpha.9.zip")) throw new Error(next.downloadUrl);
+if (!next.ps5Package || !next.ps5Package.url.endsWith("/PPSA99996.zip") ||
+    next.ps5Package.size !== 52428800 || next.ps5Package.sha256.length !== 64) {
+  throw new Error("missing ps5Package metadata");
+}
 const fromPrevious = chooseNewestRelease(releases.filter((release) => release.tag_name !== "v0.2.0-alpha.9"), "0.2.0-alpha.7");
 if (fromPrevious.tag !== "0.2.0-alpha.8") throw new Error(fromPrevious.tag);
+if (fromPrevious.ps5Package !== null) throw new Error("release without digest should not expose ps5Package");
 if (!next.releaseUrl.includes("github.com/speed-y/nuvio-pro-ps5/releases/tag/")) throw new Error(next.releaseUrl);
 if (parseLatestRelease(releases[1]) !== null) throw new Error("pull-request tag was accepted");
+
+import { resolvePs5Installer } from "./js/core/update/ps5SelfUpdate.js";
+const calls = [];
+let statusIdx = 0;
+const statuses = [
+  { phase: "downloading", percent: 40 },
+  { phase: "unpacking", percent: 85 },
+  { phase: "ready", percent: 100 }
+];
+const fakeFetch = async (url, opts) => {
+  calls.push([opts?.method || "GET", url, opts?.body || ""]);
+  if (url === "/evo/update/capabilities") {
+    return { ok: true, status: 200, json: async () => ({ supported: true }) };
+  }
+  if (url === "/evo/update/start") {
+    return { ok: true, status: 200, json: async () => ({ phase: "starting" }) };
+  }
+  if (url === "/evo/update/status") {
+    const cur = statuses[Math.min(statusIdx++, statuses.length - 1)];
+    return { ok: true, status: 200, json: async () => cur };
+  }
+  if (url === "/evo/update/apply") {
+    return { ok: true, status: 200, json: async () => ({ ok: true, phase: "applying" }) };
+  }
+  if (url === "/evo/update/cancel") {
+    return { ok: true, status: 200, json: async () => ({ phase: "cancelled" }) };
+  }
+  return { ok: false, status: 404, json: async () => ({}) };
+};
+let flushed = 0;
+const installer = await resolvePs5Installer(next, {
+  fetchImpl: fakeFetch,
+  isPs5: true,
+  flushStorage: () => { flushed += 1; },
+  pollIntervalMs: 1
+});
+if (!installer) throw new Error("expected PS5 installer");
+const progress = [];
+await installer.install((ev) => progress.push(ev));
+if (flushed !== 1) throw new Error("storage was not flushed before apply");
+if (!calls.some(([m, u]) => m === "POST" && u === "/evo/update/apply")) throw new Error("apply was not called");
+if (!progress.some((p) => !p.installing && p.percent === 40)) throw new Error("missing download progress");
+if (!progress.some((p) => p.installing && p.percent === 85)) throw new Error("missing unpack progress");
+await installer.cancel();
+if (!calls.some(([m, u]) => m === "POST" && u === "/evo/update/cancel")) throw new Error("cancel was not called");
+if (await resolvePs5Installer(next, { fetchImpl: fakeFetch, isPs5: false }) !== null) {
+  throw new Error("non-PS5 runtime should not resolve PS5 installer");
+}
 ''')
             subprocess.run(['node', str(probe)], cwd=tree, check=True, timeout=20)

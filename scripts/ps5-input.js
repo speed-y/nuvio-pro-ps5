@@ -20,13 +20,22 @@
     if (window.__nuvioPs5Activate) window.__nuvioPs5Activate(event);
   }, true);
   window.addEventListener('keydown', function (event) {
-    if (event.repeat) return;
+    if (!event.isTrusted || event.repeat || !window.__nuvioNoteInput) return;
     var key = event.key;
-    var remoteKey = key === 'ArrowUp' || key === 'ArrowDown' || key === 'ArrowLeft' ||
-      key === 'ArrowRight' || key === 'Enter' || key === 'Escape' || key === 'Backspace' ||
-      (typeof key === 'string' && (key.indexOf('Media') === 0 || key.indexOf('Digit') === 0 ||
-        key.indexOf('Audio') === 0));
-    if (remoteKey && window.__nuvioNoteInput) window.__nuvioNoteInput('remote', performance.now());
+    var code = Number(event.keyCode || 0);
+    // F1-F8 are observed PS5 DualSense browser events (Triangle/Square/Options/L1/R1/L2/R2).
+    if ((code >= 112 && code <= 119) || /^F[1-8]$/.test(String(key || ''))) {
+      window.__nuvioNoteInput('controller', performance.now());
+      return;
+    }
+    // Arrows, Enter, Escape and Backspace are shared with the DualSense controller
+    // in the PS5 system browser; switch to remote hints only on remote-specific keys.
+    var remoteKey = typeof key === 'string' && (
+      key.indexOf('Media') === 0 || key.indexOf('Audio') === 0 ||
+      key.indexOf('ColorF') === 0 || key.indexOf('Channel') === 0 ||
+      key === 'ContextMenu' || key === 'Guide' || key === 'Subtitle'
+    );
+    if (remoteKey) window.__nuvioNoteInput('remote', performance.now());
   }, true);
   var padButtons = [];
   function pollGamepads() {

@@ -720,14 +720,14 @@ vm.runInContext(fs.readFileSync(process.argv[1],'utf8')+fs.readFileSync(process.
 for(const total of [50,100,101,130]) {
  const b=Array.from({length:total-10},(_,i)=>({id:'B-'+i,addonName:'B'}));
  const a=Array.from({length:10},(_,i)=>({id:'A-'+i,addonName:'A'}));
- const s={streams:b,renderedStreamListStreams:b,addonFilter:'all',params:{},
+ const s={streams:b,renderedStreamListStreams:b,renderedStreamFocusStreams:b,addonFilter:'all',params:{},
   focusState:{zone:'card',row:8,action:'native'},streamVirtualized:b.length>100,
   streamVirtualModel:{keys:b.map(x=>x.id)},getStreamVirtualKeys:xs=>xs.map(x=>x.id),
   getFilteredStreams(filter=this.addonFilter){return filter==='all'?this.streams:this.streams.filter(x=>x.addonName===filter);},
   shouldUseStreamVirtualization:xs=>xs.length>100};
  s.streams=[...a,...b];ctx.renderSelection.call(s);
  assert.equal(s.getFilteredStreams()[s.focusState.row].id,'B-8');
- s.renderedStreamListStreams=s.streams;s.streamVirtualized=total>100;
+ s.renderedStreamListStreams=s.streams;s.renderedStreamFocusStreams=s.streams;s.streamVirtualized=total>100;
  s.streamVirtualModel={keys:s.streams.map(x=>x.id)};
  // Navigation uses row, not index. Completion must retain the current row.
  s.focusState={zone:'card',row:18,action:'native'};s.params.preferredStreamId='A-2';
@@ -1155,22 +1155,26 @@ assert.equal(ctx.__nuvioPlaybackStartSeconds(),0);
 ctx.Router.current='player';ctx.__NUVIO_PS5__=false;
 assert.equal(ctx.__nuvioPlaybackStartSeconds(),0);
 // Native playback waits for the session-scoped presentation POST, and never
-// launches after either stale preparation or a failed POST.
-for(const outcome of ['ok','post-failed','stale']) {
+// launches after either stale preparation or a failed POST. Failure/stale also
+// resets sent so a subsequent stream launch is not locked out for 30 seconds.
+for(const outcome of ['ok','post-failed','stale','play-failed']) {
  const events=[];let release;
- const context={NUVIO:true,done:0,good:'http://fixture.invalid/',
+ const context={NUVIO:true,done:0,sent:1,good:'http://fixture.invalid/',
   location:{href:'http://fixture.invalid/'},abs:'https://fixture.invalid/video',URL,encodeURIComponent,
   window:{__nuvioPreparePresentation:async()=>outcome==='stale'?null:true,
    __nuvioSavePlaybackReturn:()=>{events.push('save');return 'session-42';},
    __nuvioSendPresentation:session=>{assert.equal(session,'session-42');events.push('post');
     return new Promise(resolve=>release=resolve);}},
-  saveNow:()=>events.push('storage'),fetch:()=>events.push('play')};
+  saveNow:()=>events.push('storage'),
+  fetch:()=>{events.push('play');return outcome==='play-failed'?Promise.resolve({ok:false}):undefined;}};
  vm.createContext(context);vm.runInContext(process.argv[1],context);context.go('Title');
  await new Promise(setImmediate);
- if(outcome==='stale') {assert.deepEqual(events,[]);continue;}
+ if(outcome==='stale') {assert.deepEqual(events,[]);assert.equal(context.sent,0);assert.equal(context.done,0);continue;}
  assert.deepEqual(events,['save','storage','post']);
- release(outcome==='ok');await new Promise(setImmediate);
- assert.deepEqual(events,outcome==='ok'?['save','storage','post','play']:['save','storage','post']);
+ release(outcome==='ok'||outcome==='play-failed');await new Promise(setImmediate);
+ assert.deepEqual(events,outcome==='post-failed'?['save','storage','post']:['save','storage','post','play']);
+ assert.equal(context.sent,outcome==='ok'?1:0);
+ assert.equal(context.done,outcome==='ok'?1:0);
 }
 })().catch(e=>{console.error(e);process.exit(1)});
 """
@@ -1426,6 +1430,11 @@ int main() {
  playback_progress_serve(0,"/evo/progress?session=session-37");
  assert(!strcmp(status,"200 OK"));
  assert(!strcmp(body,"{\"positionMs\":0,\"durationMs\":1000000,\"returnToDetail\":true}"));
+ // Ready-frame played flag must not be dropped into 204 when position is 0.
+ s_progress_return_detail=0;s_progress_next_episode=0;s_progress_played=1;
+ playback_progress_serve(0,"/evo/progress?session=session-37");
+ assert(!strcmp(status,"200 OK"));
+ assert(!strcmp(body,"{\"positionMs\":0,\"durationMs\":1000000,\"played\":true}"));
 }
 '''
             probe = root/'progress.cpp'

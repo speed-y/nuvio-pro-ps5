@@ -160,10 +160,10 @@ static void playback_progress_serve(int fd, const char *path)
     if (!matches) {
         tlog("progress serve 404");
         respond(fd, "404 Not Found", "text/plain", "", 0);
-    } else if (!finished && position <= 0.0 && !return_detail) {
+    } else if (!finished && position <= 0.0 && !return_detail && !played && !next_episode && !recommendation) {
         tlog("progress serve 409");
         respond(fd, "409 Conflict", "text/plain", "", 0);
-    } else if (position <= 0.0 && !return_detail) {
+    } else if (position <= 0.0 && !return_detail && !played && !next_episode && !recommendation) {
         respond(fd, "204 No Content", "text/plain", "", 0);
     } else {
         int size = snprintf(body, sizeof body,

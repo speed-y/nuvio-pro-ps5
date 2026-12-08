@@ -31,12 +31,17 @@ def patch_native(app):
     header = app/'core/include/evo/screens/PlayerScreen.hpp'
     replace(header, '#include "evo/screens/StatefulScreen.hpp"',
         '#include "evo/screens/StatefulScreen.hpp"\n#include "evo_rmlui_bridge.h"\n#include "nuvio_presentation.h"')
-    replace(header, '    void initPlayerStateMachine();', '''    void updateNuvioPresentation(uint64_t now);
+    replace(header, '    bool hasActiveOverlay() const;',
+        '    bool hasActiveOverlay() const;\n    bool isStillWatching() const { return m_nextEpisodeState >= 1000; }')
+    replace(header, '    void initPlayerStateMachine();', '''    bool nextEpisodeCardVisible(uint64_t now) const;
+    void updateNuvioPresentation(uint64_t now);
     void fillNuvioPresentation(evo_playback_osd_params_t &p);
     nuvio_presentation_view_t m_nuvioView{};
     char m_nuvioClock[64]{};
     std::string m_nuvioRecommendation;
     uint64_t m_nuvioEndSuggestionSince = 0;
+    uint64_t m_nuvioEndSuggestionHoldUntil = 0;
+    int m_nuvioEndSuggestionKind = 0;
     uint64_t m_nuvioWaitSince = 0;
     int m_nuvioWaitReports = 0;
     void initPlayerStateMachine();''')
@@ -59,7 +64,18 @@ extern int screen;''')
             evo_webui_presentation_action(1);
             updateNuvioPresentation(NowMs());
             return true;
+        }
+        double target;
+        if (!playback->isLiveSource() && skipInterval(&target, true)) {
+            evo_boot_log("skip Triangle: action=segment position=%.3f target=%.3f",
+                playback->getPositionSeconds(), target);
+            playback->seekTo(target);
+            return true;
         }''')
+    replace(player, '        if (m_nextEpisodeState) { nextEpisode(2); m_nextEpisodeState = 0; return true; }',
+        '        if (nextEpisodeCardVisible(NowMs())) { nextEpisode(2); m_nextEpisodeState = 0; return true; }')
+    replace(player, '        if (m_nextEpisodeState && nextEpisode(1) == -2) {',
+        '        if (nextEpisodeCardVisible(NowMs()) && nextEpisode(1) == -2) {')
     replace(player, '        playback->jumpChapter(-1);', '''        if (m_nuvioView.recommendation) {
             evo_webui_presentation_action(2);
             updateNuvioPresentation(NowMs());
@@ -75,7 +91,7 @@ extern int screen;''')
         }
         evo_boot_log("skip R1: action=chapter position=%.3f", playback->getPositionSeconds());''')
     replace(player, 'if (m_nextEpisodeState || m_playbackEnded) evo_webui_return_to_nuvio();',
-        'if (m_nextEpisodeState || m_playbackEnded || m_nuvioView.recommendation) evo_webui_return_to_nuvio();')
+        'if (nextEpisodeCardVisible(NowMs()) || m_playbackEnded || m_nuvioView.recommendation) evo_webui_return_to_nuvio();')
     replace(player, '    if (m_nextEpisodeState == -2) {',
         '    if (m_nextEpisodeState == -2 || m_nextEpisodeState == -3) {')
     replace(player, '    m_nextEpisodeState = nextEpisode();', '''    m_nextEpisodeState = nextEpisode();
@@ -86,6 +102,9 @@ extern int screen;''')
         m_nuvioView.parental || m_nuvioView.recommendation) return true;''')
     replace(player, '    } else if ((m_nextEpisodeState || m_playbackEnded || skipType ||',
         '    } else if ((m_nuvioView.pause || m_nuvioView.parental || m_nuvioView.recommendation || m_nextEpisodeState || m_playbackEnded || skipType ||')
+    replace(player, '                         playback->isScrubbing() || isBuffering;',
+        '                         (m_nuvioEndSuggestionKind != 0 && now < m_nuvioEndSuggestionHoldUntil) ||\n'
+        '                         playback->isScrubbing() || isBuffering;')
     source = player.read_text()
     anchor = '        evo_rmlui_update_playback_params(&p);'
     if source.count(anchor) != 2: raise RuntimeError('Pinned General OSD branches changed')
@@ -96,6 +115,8 @@ extern int screen;''')
     m_nuvioClock[0] = 0;
     m_nuvioRecommendation.clear();
     m_nuvioEndSuggestionSince = 0;
+    m_nuvioEndSuggestionHoldUntil = 0;
+    m_nuvioEndSuggestionKind = 0;
     m_nuvioWaitSince = 0;
     m_nuvioWaitReports = 0;
     StatefulScreen::onExit();''')

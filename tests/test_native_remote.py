@@ -111,14 +111,14 @@ enum class ScreenId { Player, Browser, ExitConfirm, MediaInfo, ChapterPicker,
                       SubtitlePicker, AudioTrackPicker, SettingsSystem };
 enum class ViewMode { Fit, Fill, Stretch };
 struct Playback {
-    int toggles = 0, chapters = 0, seeks = 0, holdUpdates = 0, pausedSets = 0;
+    int toggles = 0, chapters = 0, seeks = 0, holdUpdates = 0, pausedSets = 0, seekToCalls = 0;
     uint32_t lastHold = 0;
     bool paused = false, live = false;
     double scrub = 0, duration = 200, seekToPos = -1;
     void updateScrubHold(uint32_t held) { ++holdUpdates; lastHold = held; }
     void togglePause() { ++toggles; paused = !paused; }
     void setPaused(bool value) { paused = value; ++pausedSets; }
-    void seekTo(double position) { seekToPos = position; }
+    void seekTo(double position) { ++seekToCalls; seekToPos = position; }
     double getDurationSeconds() { return duration; }
     bool isPaused() { return paused; }
     bool isLiveSource() { return live; }
@@ -133,6 +133,8 @@ struct Metadata { int chapters = 0; int getChapterCount() { return chapters; } }
 struct PlayerScreen {
     uint64_t m_controlsLastUsedMs = 0, m_lastPlayPauseToggleMs = 0;
     bool m_showStatsForNerds = false;
+    bool stillWatching = false;
+    bool isStillWatching() const { return stillWatching; }
     void toggleStatsForNerds() { m_showStatsForNerds = !m_showStatsForNerds; }
     bool handleInput(uint32_t pressed, uint32_t held, uint32_t released);
 };
@@ -142,6 +144,7 @@ struct ScreenManager {
     int calls = 0;
     uint32_t lastPressed = 0, lastHeld = 0, lastReleased = 0;
     ScreenId getCurrentScreenId() { return id; }
+    PlayerScreen* getCurrentScreen() { return &player; }
     void navigateTo(ScreenId value) { navigated = value; }
     void handleInput(uint32_t p, uint32_t h, uint32_t r) {
         ++calls; lastPressed = p; lastHeld = h; lastReleased = r;
@@ -360,6 +363,44 @@ void remote_action_menu() {
     assert(playback.seeks == 0); // The list consumes Down.
     remoteState.buttons = Cross; f.frame(1900);
     assert(manager.navigated == ScreenId::AudioTrackPicker);
+    // Holding OK across subsequent frames after menu choose must not leak Cross.
+    const int togglesBefore = playback.toggles;
+    f.frame(1916); f.frame(1932);
+    assert(!(manager.lastPressed & Cross) && playback.toggles == togglesBefore);
+    remoteState.buttons = 0; f.frame(1950);
+    // Closing the menu with Back held across frames must not leak Circle into exit.
+    manager.navigated = ScreenId::Player;
+    remoteState.unknown[3] = 18; f.frame(2000); f.frame(2700);
+    assert(toastBody.find("Subtitles") != std::string::npos);
+    remoteState.unknown[3] = 15; f.frame(2800);
+    assert(manager.navigated == ScreenId::Player);
+    f.frame(2816); f.frame(2832);
+    assert(manager.navigated == ScreenId::Player && !(manager.lastPressed & Circle));
+}
+
+void remote_edge_and_still_watching() {
+    Fixture f; f.m_padHandle = -1;
+    metadata.chapters = 3;
+    // Holding a number key seeks once on the press edge, not every frame.
+    remoteState.unknown[3] = 5;
+    f.frame(1000); f.frame(1016); f.frame(1032);
+    assert(playback.seekToPos == 100 && playback.seekToCalls == 1);
+    remoteState.unknown[3] = 0; f.frame(1100);
+    // While Still Watching is active, number seek, Play/Pause, Guide, and menu are blocked.
+    manager.player.stillWatching = true;
+    playback.paused = true;
+    remoteState.unknown[3] = 4; f.frame(1200);
+    assert(playback.seekToCalls == 1);
+    remoteState.unknown[3] = 22; f.frame(1300);
+    assert(playback.paused && playback.pausedSets == 0);
+    remoteState.unknown[3] = 44; f.frame(1400);
+    assert(manager.navigated == ScreenId::Player);
+    remoteState.unknown[3] = 18; f.frame(1500); f.frame(2300);
+    assert(toastBody.find("Subtitles") == std::string::npos);
+    // Basic OK / Back still reach PlayerScreen for the Still Watching prompt.
+    remoteState.unknown[3] = 0; f.frame(2350);
+    remoteState.unknown[3] = 13; f.frame(2400);
+    assert(manager.lastPressed & Cross);
 }
 
 void remote_user_remap() {
@@ -541,7 +582,8 @@ class NativeRemoteTests(unittest.TestCase):
 ''' + '\n'.join(f'    if (name == "{name}") {{ {name}(); puts("{name}: passed"); return 0; }}'
                  for name in ('baseline_remote_only', 'remote_only', 'failed_controller', 'overlap', 'asymmetric_directions',
                               'disconnect', 'acquisition', 'browser_ownership', 'remote_codes',
-                              'remote_direct_actions', 'remote_action_menu', 'remote_learn_mode',
+                              'remote_direct_actions', 'remote_action_menu', 'remote_edge_and_still_watching',
+                              'remote_learn_mode',
                               'remote_user_remap', 'glyph_switch', 'glyph_menu',
                               'glyph_menu_code', 'glyph_menu_bit',
                               'keyboard_and_nonplayer', 'controller_unchanged')) + '\n    return 2;\n}\n')
@@ -601,6 +643,9 @@ class NativeRemoteTests(unittest.TestCase):
 
     def test_long_menu_opens_an_action_list_without_seeking(self):
         self.run_case('remote_action_menu')
+
+    def test_direct_actions_trigger_on_edge_and_respect_still_watching(self):
+        self.run_case('remote_edge_and_still_watching')
 
     def test_learn_file_shows_the_raw_code_and_stays_off_without_it(self):
         self.run_case('remote_learn_mode')

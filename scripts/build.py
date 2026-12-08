@@ -1745,7 +1745,15 @@ def main():
     run([sdk/'bin/prospero-clang', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
          '-DNUVIO_WATCH', ROOT/'scripts/promote.c', ROOT/'scripts/ui_server.c',
          '-lkernel_sys', '-lkernel_web', '-o', WORK/'nuvio.elf'], env=env)
+    self_updater = WORK/'self-updater.elf'
+    run([sdk/'bin/prospero-clang', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+         '-I', sdk/'target/user/homebrew/include', '-L', sdk/'target/user/homebrew/lib',
+         ROOT/'scripts/self_updater.c', ROOT/'vendor/sha256.c',
+         '-lz', '-lkernel_sys', '-lkernel_web', '-o', self_updater], env=env)
+    import elfcheck
+    elfcheck.validate(str(self_updater))
     dist = evo/'output/app'/TITLE
+    shutil.copyfile(self_updater, dist/'self-updater.elf')
     (dist/'portable.txt').touch()
     # The upstream packager omits DDS. Assemble Shell media before hashing it.
     for name in ('pic0.dds', 'pic1.dds'):

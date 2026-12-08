@@ -1,3 +1,42 @@
+--- a/appinfo.json
++++ b/appinfo.json
+@@ -1,12 +1,17 @@
+ {
+   "id": "space.nuvio.webos",
+-  "version": "1.5.6",
++  "version": "0.2.0-alpha.9",
+   "vendor": "Nuvio Media",
+   "type": "web",
+   "main": "index.html",
+   "title": "Nuvio TV",
+   "appDescription": "Bring your sources together in one TV library.",
+-  "keywords": ["streaming", "video", "media", "tv"],
++  "keywords": [
++    "streaming",
++    "video",
++    "media",
++    "tv"
++  ],
+   "category": "entertainment",
+   "icon": "icon.png",
+   "largeIcon": "largeIcon.png",
+@@ -15,8 +20,14 @@
+   "handlesRelaunch": true,
+   "resolution": "1920x1080",
+   "transparent": false,
+-  "services": ["space.nuvio.webos.service"],
+-  "requiredPermissions": ["internet", "media.operation", "media.query"],
++  "services": [
++    "space.nuvio.webos.service"
++  ],
++  "requiredPermissions": [
++    "internet",
++    "media.operation",
++    "media.query"
++  ],
+   "requiredACG": [
+     "application.launcher",
+     "application.query",
 --- a/css/base.css
 +++ b/css/base.css
 @@ -71,6 +71,13 @@
@@ -16,7 +55,7 @@
    box-sizing: border-box;
 --- a/css/components-21.css
 +++ b/css/components-21.css
-@@ -228,6 +228,9 @@
+@@ -234,6 +234,9 @@
  }
  
  .settings-account-signout-button {
@@ -51,7 +90,7 @@
  .detail-morelike-poster-image {
 --- a/css/components-60.css
 +++ b/css/components-60.css
-@@ -212,10 +212,6 @@
+@@ -218,10 +218,6 @@
    will-change: auto !important;
  }
  
@@ -61,9 +100,9 @@
 -.performance-constrained .series-cast-card.focused,
  .performance-constrained .detail-company-card.focused,
  .performance-constrained .detail-comment-card.focused,
- .performance-constrained .series-primary-btn.focused,
-@@ -226,10 +222,6 @@
-   box-shadow: 0 0 0 2px var(--focus-color, #fff) !important;
+ .performance-constrained .series-season-btn.focused {
+@@ -243,10 +239,6 @@
+     inset 0 0 0 8px var(--bg-color, #0d0d0d) !important;
  }
  
 -.legacy-tizen .series-episode-card.focused,
@@ -72,8 +111,8 @@
 -.legacy-tizen .series-cast-card.focused,
  .legacy-tizen .detail-company-card.focused,
  .legacy-tizen .detail-comment-card.focused,
- .legacy-tizen .series-primary-btn.focused,
-@@ -393,3 +385,318 @@
+ .legacy-tizen .series-season-btn.focused {
+@@ -400,3 +392,321 @@
    transform: none !important;
    will-change: auto !important;
  }
@@ -218,10 +257,9 @@
 +  padding: 8px 6px 4px;
 +  margin-left: -6px;
 +}
-+/* Upstream .performance-constrained applies tizenCardLift scale(1.03) and outer
-+ * box-shadows to .series-primary-btn/.series-circle-btn (while omitting
-+ * .series-secondary-btn), making Resume/Play taller and clipping pill edges.
-+ * Keep uniform inset focus rings and unscaled geometry on Detail controls. */
++/* Keep uniform inset focus rings and unscaled geometry on Detail controls
++ * under .performance-constrained, preserving upstream's double-inset ring
++ * on primary/secondary/circle actions for light themes. */
 +.performance-constrained .series-primary-btn.focused,
 +.performance-constrained .series-secondary-btn.focused,
 +.performance-constrained .series-circle-btn.focused,
@@ -239,7 +277,11 @@
 +}
 +.performance-constrained .series-primary-btn.focused,
 +.performance-constrained .series-secondary-btn.focused,
-+.performance-constrained .series-circle-btn.focused,
++.performance-constrained .series-circle-btn.focused {
++  box-shadow:
++    inset 0 0 0 4px var(--detail-focus-ring, #ffffff),
++    inset 0 0 0 8px var(--bg-color, #0d0d0d) !important;
++}
 +.performance-constrained .detail-company-card.focused {
 +  box-shadow: inset 0 0 0 4px var(--detail-focus-ring, var(--focus-color, #fff)) !important;
 +}
@@ -394,8 +436,8 @@
 +
 --- a/js/app.js
 +++ b/js/app.js
-@@ -13,6 +13,16 @@
- import { NON_BACKSTACK_ROUTES, Router } from "./ui/navigation/router.js";
+@@ -21,6 +21,16 @@
+ import { HomeScreen, NON_BACKSTACK_ROUTES, Router } from "./ui/navigation/router.js";
  import { FocusEngine } from "./ui/navigation/focusEngine.js";
  import { PlayerController } from "./core/player/playerController.js";
 +import { StreamPreferencesStore } from "./data/local/streamPreferencesStore.js";
@@ -411,7 +453,73 @@
  import { AuthManager } from "./core/auth/authManager.js";
  import { AuthState } from "./core/auth/authState.js";
  import { DeviceSessionRegistration } from "./core/auth/deviceSessionRegistration.js";
-@@ -114,6 +124,781 @@
+@@ -122,8 +132,63 @@
+   });
+ }
+ 
+-const materialIconsStylesheetLoaded = loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.icons);
+-void loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.text);
++function loadRemoteStylesheetWithRetry(href, onRecovered) {
++  const first = loadRemoteStylesheet(href);
++  if (!globalThis.__NUVIO_PS5__ || typeof window === "undefined") {
++    return first;
++  }
++  first.then((loaded) => {
++    if (loaded) return;
++    let retrying = false;
++    let done = false;
++    let timer = null;
++    const delays = [3000, 8000, 15000];
++    let step = 0;
++    const cleanup = () => {
++      if (timer) { clearTimeout(timer); timer = null; }
++      window.removeEventListener("online", attempt);
++      document.removeEventListener("visibilitychange", onVisible);
++    };
++    const removeFailed = () => {
++      try {
++        document.querySelectorAll('link[rel="stylesheet"]').forEach((node) => {
++          if (node.href === href && !node.sheet) node.remove();
++        });
++      } catch (_) {}
++    };
++    const attempt = () => {
++      if (done || retrying) return;
++      retrying = true;
++      removeFailed();
++      loadRemoteStylesheet(href).then((ok) => {
++        retrying = false;
++        if (ok) {
++          done = true;
++          cleanup();
++          onRecovered?.();
++        } else if (step < delays.length) {
++          timer = setTimeout(attempt, delays[step++]);
++        }
++      });
++    };
++    const onVisible = () => {
++      if (!document.hidden) attempt();
++    };
++    window.addEventListener("online", attempt);
++    document.addEventListener("visibilitychange", onVisible);
++    timer = setTimeout(attempt, delays[step++]);
++  });
++  return first;
++}
++
++const materialIconsStylesheetLoaded = loadRemoteStylesheetWithRetry(REMOTE_FONT_STYLESHEETS.icons, () => {
++  try {
++    document.fonts?.load?.('24px "Material Icons"', "home")?.then(() => {
++      document.documentElement.classList.add("material-icons-ready");
++    }).catch(() => {});
++  } catch (_) {}
++});
++void loadRemoteStylesheetWithRetry(REMOTE_FONT_STYLESHEETS.text);
+ 
+ const GUEST_QR_BYPASS_KEY = "skipAuthQrGate";
+ const SIGNED_OUT_ALLOWED_ROUTES = new Set([
+@@ -133,6 +198,781 @@
    "serverConnection"
  ]);
  let hasSelectedProfileThisSession = false;
@@ -732,7 +840,7 @@
 +  if (settings.parentalGuideEnabled !== false && identity.imdbId) {
 +    tasks.push((async () => {
 +      const series = ["series", "tv", "show", "tvshow"].includes(identity.itemType);
-+      const response = series && identity.season && identity.episode
++      const response = series && identity.season != null && identity.episode != null
 +        ? await parentalGuideRepository.getTvGuide(identity.imdbId, identity.season, identity.episode)
 +        : await parentalGuideRepository.getMovieGuide(identity.imdbId);
 +      if (active()) prepared.dto.parental = ps5GeneralText(buildLocalizedParentalWarnings(response?.parentalGuide || {})
@@ -1193,7 +1301,7 @@
  let appShellRendered = false;
  let updateCheckStarted = false;
  
-@@ -361,6 +1146,11 @@
+@@ -520,6 +1360,11 @@
  }
  
  async function shouldShowProfileSelection() {
@@ -1205,7 +1313,7 @@
    const profiles = await ProfileManager.getProfiles();
    const activeProfileId = ProfileManager.getActiveProfileId();
    const cachedPinStates = ProfileSyncService.getCachedProfileLockStates();
-@@ -385,7 +1175,7 @@
+@@ -544,7 +1389,7 @@
    }
    const activeProfileHasPin = hasProfilePin(pinStates, activeProfileId);
  
@@ -1214,7 +1322,7 @@
      return { show: false, pinStates, liveStateKnown };
    }
  
-@@ -435,13 +1225,27 @@
+@@ -594,13 +1439,27 @@
    // The startup sync fans out to about ten remote surfaces. Home paints from
    // its local cache first and refreshes when the pull completes, so starting
    // the pull after that paint keeps the first screen responsive.
@@ -1249,7 +1357,7 @@
    const storedResumeRoute =
      restoreWebOsRoute && typeof Router.consumeWebOsResumeRoute === "function"
        ? Router.consumeWebOsResumeRoute()
-@@ -825,8 +1629,10 @@
+@@ -1022,8 +1881,10 @@
          // Honor "remember last profile" for guests too: skip the picker and go
          // straight in with the last profile (guests have no PIN).
          if (
@@ -1298,7 +1406,7 @@
    if (platformName === "tizen") {
 --- a/js/core/player/playerControllerMethods-19-pause.js
 +++ b/js/core/player/playerControllerMethods-19-pause.js
-@@ -251,9 +251,6 @@
+@@ -291,9 +291,6 @@
        allowCloudSync = true,
        seekTargetSeconds = this.getWebOsExactSeekTargetSeconds?.()
      } = {}) {
@@ -1362,7 +1470,7 @@
    const effectiveMode = experience.mode || (layout.hasChosenLayout ? "ADVANCED" : null);
 --- a/js/core/profile/profileSelectionScreenMethods-01-mount.js
 +++ b/js/core/profile/profileSelectionScreenMethods-01-mount.js
-@@ -226,7 +226,7 @@
+@@ -227,7 +227,7 @@
          : t("profile_selection_subtitle", {}, "Select a profile to continue");
        const hint = this.isManagementMode
          ? t("profile_manage_hint", {}, "Select a profile to manage")
@@ -1380,7 +1488,7 @@
  
  export function createProfileSelectionScreenMethods03() {
    const { PROFILE_PIN_TEXT, getDefaultProfileColor, escapeHtml, centerAvatarRowInScrollContainer, findNearestByHorizontalCenter } =
-@@ -48,7 +49,11 @@
+@@ -51,7 +52,11 @@
                  <div class="profile-pin-support${this.pinOverlayError ? " is-error" : ""}">${escapeHtml(support)}</div>
                  <div class="profile-pin-keypad" aria-label="PIN keypad">${this.renderPinKeypad()}</div>
                  ${isSingleEntryMode ? `<div class="profile-pin-forgot">${escapeHtml(PROFILE_PIN_TEXT.forgot)}</div>` : ""}
@@ -1395,7 +1503,7 @@
            </div>
 --- a/js/core/profile/profileSelectionScreenMethods-06-submit-completed-pin.js
 +++ b/js/core/profile/profileSelectionScreenMethods-06-submit-completed-pin.js
-@@ -159,11 +159,16 @@
+@@ -167,11 +167,16 @@
      async handlePinOverlayKeyDown(event) {
        const code = Number(event?.keyCode || 0);
        const key = String(event?.key || "");
@@ -1420,32 +1528,118 @@
          PluginRuntime.cancelAll();
          await ProfileManager.setActiveProfile(profileId);
 +        await globalThis.__nuvioRestorePlaybackProgress?.();
-         StartupSyncService.enableProfileScopedSync();
-         detailWatchedEnrichmentService.invalidateAllCache();
-         await I18n.init();
---- a/js/core/tmdb/tmdbMetadataServiceMethods-02-fetch-episode-enrichment.js
-+++ b/js/core/tmdb/tmdbMetadataServiceMethods-02-fetch-episode-enrichment.js
-@@ -81,9 +81,14 @@
-       const url = `${TMDB_BASE_URL}/collection/${encodeURIComponent(String(collectionId))}?api_key=${encodeURIComponent(apiKey)}&language=${encodeURIComponent(lang)}`;
-       const response = await fetch(url);
+         // The account wins at sign-in. Load its settings before Home so an
+         // edit made right after login cannot be pushed over them first.
+         await ProfileSettingsSyncService.pull(profileId).catch(() => false);
+--- a/js/core/tmdb/tmdbService.js
++++ b/js/core/tmdb/tmdbService.js
+@@ -105,9 +105,15 @@
+       }
+       noteTmdbRequestResult(url, { status: Number(response.status || 0) });
        if (!response.ok) {
--        return [];
+-        return null;
 -      }
--      const data = await response.json();
+-      return response.json();
 +        globalThis.__nuvioPs5TmdbResponse?.(response, null, -1);
-+        return [];
++        return null;
 +      }
-+      const data = await response.json().catch(error => {
++      const data = await response.json().catch((error) => {
 +        globalThis.__nuvioPs5TmdbResponse?.(response, null, 0);
 +        throw error;
 +      });
 +      globalThis.__nuvioPs5TmdbResponse?.(response, data, 1);
-       return sortCollectionPartsByReleaseDate(data?.parts)
-         .map((item) => ({
-           id: item?.id ? `tmdb:${String(item.id)}` : "",
++      return data;
+     })();
+     return await Promise.race([request, deadline]);
+   } finally {
+--- a/js/core/update/appUpdateService.js
++++ b/js/core/update/appUpdateService.js
+@@ -1,6 +1,6 @@
+ import { withRequestTimeout } from "../network/requestTimeout.js";
+ 
+-const LATEST_RELEASE_URL = "https://api.github.com/repos/NuvioMedia/NuvioTVSmart/releases/latest";
++const LATEST_RELEASE_URL = "https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases?per_page=30";
+ const DEFAULT_TIMEOUT_MS = 8000;
+ const DEFAULT_RETRY_DELAY_MS = 2000;
+ const DEFAULT_MAX_ATTEMPTS = 2;
+@@ -73,23 +73,56 @@
+   return { url, sha256: digest[1].toLowerCase() };
+ }
+ 
++const FORK_VERSION_TAG = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
++
+ export function parseLatestRelease(release) {
+-  if (!release || release.draft || release.prerelease) {
++  if (!release || release.draft) {
+     return null;
+   }
+ 
+-  const tag = releaseTag(release);
+-  if (!tag) {
++  const raw = releaseTag(release);
++  const match = raw.match(FORK_VERSION_TAG);
++  if (!match) {
+     return null;
+   }
++  const tag = match[1];
++  const assets = Array.isArray(release.assets) ? release.assets : [];
++  const storeZip = assets.find((item) => item && item.name === "PPSA99996.zip");
++  const zip = assets.find((item) => item && item.name === `nuvio-pro-ps5-${tag}.zip`)
++    || storeZip;
++  const releaseUrl = String(release.html_url || "").trim()
++    || "https://github.com/speed-y/nuvio-pro-ps5/releases";
++  const downloadUrl = String(zip && zip.browser_download_url || "").trim() || releaseUrl;
++  const storeDigest = String(storeZip && storeZip.digest || "").trim().match(/^sha256:([0-9a-f]{64})$/i);
++  const storeUrl = String(storeZip && storeZip.browser_download_url || "").trim();
++  const storeSize = Number(storeZip && storeZip.size);
++  const ps5Package = storeZip && storeUrl && storeDigest && Number.isFinite(storeSize) && storeSize > 0
++    ? { url: storeUrl, sha256: storeDigest[1].toLowerCase(), size: Math.round(storeSize) }
++    : null;
+ 
+   return {
+     tag,
+-    title: String(release.name || tag).trim() || tag,
++    title: String(release.name || raw).trim() || tag,
+     notes: String(release.body || "").trim(),
+-    releaseUrl: String(release.html_url || "").trim() || null,
+-    webosPackage: parseWebosPackage(release, tag)
++    releaseUrl,
++    downloadUrl,
++    ps5Package
+   };
++}
++
++export function chooseNewestRelease(releases, currentVersion) {
++  const list = Array.isArray(releases) ? releases : releases ? [releases] : [];
++  let best = null;
++  for (const release of list) {
++    const parsed = parseLatestRelease(release);
++    if (!parsed || !isRemoteAppVersionNewer(parsed.tag, currentVersion)) {
++      continue;
++    }
++    if (!best || isRemoteAppVersionNewer(parsed.tag, best.tag)) {
++      best = parsed;
++    }
++  }
++  return best;
+ }
+ 
+ export async function getLatestAppUpdate({
+@@ -118,10 +151,7 @@
+         throw error;
+       }
+ 
+-      const release = parseLatestRelease(await response.json());
+-      if (!release || !isRemoteAppVersionNewer(release.tag, currentVersion)) {
+-        return null;
+-      }
++      const release = chooseNewestRelease(await response.json(), currentVersion);
+       return release;
+     },
+     Math.max(1, Number(timeoutMs) || DEFAULT_TIMEOUT_MS)
 --- a/js/data/local/playerSettingsStore.js
 +++ b/js/data/local/playerSettingsStore.js
-@@ -132,6 +132,7 @@
+@@ -183,6 +183,7 @@
    const normalized = String(value || "")
      .trim()
      .toUpperCase();
@@ -1463,7 +1657,7 @@
      const key = contentKey(params);
      if (!key || !payload || !profileId) return false;
      const entry = {
-@@ -81,6 +82,7 @@
+@@ -92,6 +93,7 @@
      return true;
    },
    getValid(params, maxAgeMs, profileId = activeStreamLinkProfile()) {
@@ -1475,19 +1669,19 @@
 +++ b/js/data/repository/skipIntroRepository.js
 @@ -243,7 +243,12 @@
    const timeoutMs = Platform.isTizen() || Platform.isWebOS() ? 8000 : 3500;
-   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
    try {
--    const response = await fetch(url, {
-+    // IntroDB does not allow the console's loopback browser origin.
+     return await withRequestTimeout(async (signal) => {
+-      const response = await fetch(url, {
++      // IntroDB does not allow the console's loopback browser origin.
 +    // Keep its existing mapping/cache and fetch only this service natively.
 +    const endpoint = new URL(url);
 +    const target = globalThis.__NUVIO_PS5__ && endpoint.origin === "https://api.introdb.app" && endpoint.pathname === "/segments"
 +      ? "/evo/skip-metadata" + endpoint.search : url;
 +    const response = await fetch(target, {
-       method: options.method || "GET",
-       headers: options.headers || undefined,
-       body: options.body || undefined,
-@@ -455,8 +460,10 @@
+         method: options.method || "GET",
+         headers: options.headers || undefined,
+         body: options.body || undefined,
+@@ -452,8 +457,10 @@
      const url = new URL("segments", baseUrl);
      url.searchParams.set("imdb_id", normalizedImdbId);
      url.searchParams.set("is_movie", "true");
@@ -1502,20 +1696,7 @@
    }
 --- a/js/data/repository/subtitleRepository.js
 +++ b/js/data/repository/subtitleRepository.js
-@@ -116,7 +116,11 @@
-         if (!this.isSubtitleResource(resource?.name)) {
-           return false;
-         }
--        return this.supportsType(resource, normalizedType, normalizedId);
-+        if (!globalThis.__NUVIO_PS5__)
-+          return this.supportsType(resource, normalizedType, normalizedId);
-+        return this.buildActualIdCandidates(normalizedType, idCandidates, videoId, {
-+          ...options, idPrefixes: addon?.idPrefixes
-+        }).some((candidate) => this.supportsType(resource, normalizedType, candidate));
-       })
-     );
- 
-@@ -172,6 +176,7 @@
+@@ -184,6 +184,7 @@
          })
          .filter((subtitle) => Boolean(subtitle.url));
  
@@ -1523,7 +1704,7 @@
        subtitles.forEach((subtitle) => {
          const key = `${subtitle.url}::${String(subtitle.lang || "").toLowerCase()}`;
          if (seen.has(key)) {
-@@ -179,7 +184,15 @@
+@@ -191,7 +192,15 @@
          }
          seen.add(key);
          merged.push(subtitle);
@@ -1541,7 +1722,7 @@
      return merged;
 --- a/js/data/repository/watchProgressRepository.js
 +++ b/js/data/repository/watchProgressRepository.js
-@@ -89,6 +89,51 @@
+@@ -94,6 +94,51 @@
    return globalThis.document?.body?.classList?.contains("performance-constrained") ? 15000 : 1500;
  }
  
@@ -1593,7 +1774,7 @@
  function queueWatchProgressCloudSync(
    profileId = activeProfileId(),
    delayMs = getWatchProgressSyncDebounceMs()
-@@ -104,41 +149,7 @@
+@@ -109,41 +154,7 @@
        return;
      }
      watchProgressSyncTimers.delete(profileKey);
@@ -1636,7 +1817,7 @@
    }, delayMs);
    watchProgressSyncTimers.set(profileKey, timerId);
  }
-@@ -200,15 +211,100 @@
+@@ -205,15 +216,100 @@
    );
  }
  
@@ -1741,7 +1922,7 @@
  }
  
  async function deleteWatchProgressFromCloud(items = [], profileId = activeProfileId()) {
-@@ -899,6 +995,100 @@
+@@ -967,6 +1063,100 @@
      }
    }
  
@@ -1842,7 +2023,7 @@
    async getProgressByContentId(contentId) {
      return (
        WatchProgressStore.listForProfile(activeProfileId()).find((item) =>
-@@ -933,17 +1123,18 @@
+@@ -1001,17 +1191,18 @@
      return this.getResumeByContentIds([contentId], target);
    }
  
@@ -1864,7 +2045,7 @@
        );
        WatchProgressStore.replaceForProfile(pid, remaining);
      } else {
-@@ -953,7 +1144,12 @@
+@@ -1021,7 +1212,12 @@
      // Android removeProgress() -> refreshNow(): force the next reconciliation.
      requestTraktRefreshAfterWatchAction();
      invalidateContinueWatchingDisplaySnapshot();
@@ -1880,7 +2061,7 @@
    async getRecent(limit = 30, { enrichMetadata = true } = {}) {
 --- a/js/data/repository/watchedItemsRepository.js
 +++ b/js/data/repository/watchedItemsRepository.js
-@@ -443,6 +443,51 @@
+@@ -449,6 +449,51 @@
  const watchedItemsSyncInFlightByProfile = new Map();
  let watchedItemsSyncGeneration = 0;
  
@@ -1932,7 +2113,7 @@
  function queueWatchedItemsCloudSync(profileId = activeProfileId(), delayMs = 250) {
    const profileKey = String(profileId || "1");
    const generation = watchedItemsSyncGeneration;
-@@ -455,41 +500,7 @@
+@@ -461,41 +506,7 @@
        return;
      }
      watchedItemsSyncTimers.delete(profileKey);
@@ -1975,7 +2156,7 @@
    }, delayMs);
    watchedItemsSyncTimers.set(profileKey, timerId);
  }
-@@ -687,7 +698,12 @@
+@@ -744,7 +755,12 @@
        );
      }
      invalidateTraktWatchedForItems(normalizedItems);
@@ -1989,7 +2170,7 @@
      const current = succeeded.filter((item) => manualWatchedCurrent(operation, item));
      return {
        ok: providerSucceeded && current.length === normalizedItems.length,
-@@ -817,8 +833,17 @@
+@@ -889,8 +905,17 @@
      }
      if (!isCurrent()) return false;
      await deleteWatchedItemsFromCloud(removedItems, pid);
@@ -2046,7 +2227,7 @@
  
 --- a/js/platform/adapters/browserAdapter.js
 +++ b/js/platform/adapters/browserAdapter.js
-@@ -22,7 +22,7 @@
+@@ -27,7 +27,7 @@
    },
  
    getDeviceLabel() {
@@ -2068,7 +2249,7 @@
      return false;
 --- a/js/platform/tizen/tizenCapabilities.js
 +++ b/js/platform/tizen/tizenCapabilities.js
-@@ -198,6 +198,7 @@
+@@ -210,6 +210,7 @@
    },
  
    canUsePlugins(runtime = globalThis) {
@@ -2076,6 +2257,109 @@
      const capabilities = getTizenCapabilities(runtime);
      return !capabilities.isTizen || capabilities.tizenPluginVersionSupported;
    },
+--- a/js/ui/components/appUpdatePrompt.js
++++ b/js/ui/components/appUpdatePrompt.js
+@@ -1,5 +1,6 @@
+ import { I18n } from "../../i18n/index.js";
+ import { resolveHomebrewInstaller } from "../../core/update/homebrewUpdateInstaller.js";
++import { resolvePs5Installer } from "../../core/update/ps5SelfUpdate.js";
+ import { NuvioDialog } from "./nuvioDialog.js";
+ 
+ let installInProgress = false;
+@@ -64,7 +65,7 @@
+ 
+ export function showAppUpdatePrompt(
+   update,
+-  { documentRef = globalThis.document, onClose, resolveInstaller = resolveHomebrewInstaller } = {}
++  { documentRef = globalThis.document, onClose, resolveInstaller = (u) => (globalThis.__NUVIO_PS5__ ? resolvePs5Installer(u) : resolveHomebrewInstaller(u)) } = {}
+ ) {
+   if (!update || !documentRef?.body) {
+     return null;
+@@ -85,6 +86,20 @@
+ 
+   const notes = buildReleaseNotesContent(update.notes, documentRef);
+   content.appendChild(notes);
++  const addLink = (label, href) => {
++    if (!href) return;
++    const link = documentRef.createElement("a");
++    link.className = "app-update-link";
++    link.href = href;
++    link.target = "_blank";
++    link.rel = "noopener";
++    link.textContent = label;
++    content.appendChild(link);
++  };
++  addLink("Open release", update.releaseUrl);
++  if (update.downloadUrl && update.downloadUrl !== update.releaseUrl) {
++    addLink("Download package", update.downloadUrl);
++  }
+ 
+   const error = documentRef.createElement("div");
+   error.className = "nuvio-dialog-error";
+@@ -102,6 +117,9 @@
+     }
+   };
+   const close = () => {
++    if (installInProgress && installer && typeof installer.cancel === "function") {
++      void installer.cancel();
++    }
+     const activeDialog = dialog;
+     dialog = null;
+     notifyClosed();
+@@ -121,17 +139,22 @@
+       // webOS closes the app while replacing it, so this usually never resolves.
+       await installer.install(({ installing, percent }) => {
+         if (installing) {
+-          setLabel(t("update_installing_ellipsis", "Installing…"));
++          const inst = t("update_installing_ellipsis", "Installing…");
++          setLabel(percent === null ? inst : `${inst} ${percent}%`);
+         } else {
+           setLabel(percent === null ? downloading : `${downloading} ${percent}%`);
+         }
+       });
++      installInProgress = false;
+       close();
+     } catch (failure) {
+       console.warn("Homebrew Channel update failed", failure);
+-      error.textContent = t(
++      const detail = globalThis.__NUVIO_PS5__ && failure && failure.message
++        ? String(failure.message).trim()
++        : "";
++      error.textContent = detail || t(
+         "update_homebrew_failed",
+-        "The update could not be installed. Try again, or use Nuvio TV Installer."
++        "The update could not be installed. Try again, or download the package from GitHub releases."
+       );
+       content.appendChild(error);
+       setLabel(t("action_retry", "Retry"));
+@@ -144,7 +167,7 @@
+     title: t("update_title", "App Update"),
+     subtitle: t(
+       "update_installer_required",
+-      "Use Nuvio TV Installer to update the app on your TV."
++      "Download the newer Nuvio Pro package from this project's GitHub releases."
+     ),
+     widthVw: 52.1,
+     panelClassName: "app-update-dialog",
+@@ -163,6 +186,9 @@
+       }
+     ],
+     onDismiss: () => {
++      if (installInProgress && installer && typeof installer.cancel === "function") {
++        void installer.cancel();
++      }
+       dialog = null;
+       notifyClosed();
+     }
+@@ -178,7 +204,7 @@
+         }
+         installer = resolved;
+         dialog?.setSubtitle(
+-          t(
++          resolved.subtitle || t(
+             "update_homebrew_available",
+             "Install this update through Homebrew Channel. The app closes when it is done."
+           )
 --- a/js/ui/components/posterOptionsMenu.js
 +++ b/js/ui/components/posterOptionsMenu.js
 @@ -202,17 +202,7 @@
@@ -2112,10 +2396,10 @@
 +    initPs5Navigation();
      this.boundHandleKey = this.handleKey.bind(this);
      this.boundHandleKeyUp = this.handleKeyUp.bind(this);
-     this.boundHandlePointerMove = this.handlePointerMove.bind(this);
+     // Android drops the keys of a window that lost focus. A TV can background
 --- a/js/ui/navigation/routerMethods-02-complete-route-return-back-guard.js
 +++ b/js/ui/navigation/routerMethods-02-complete-route-return-back-guard.js
-@@ -40,14 +40,15 @@
+@@ -41,14 +41,15 @@
      },
      isWebOsResumeRouteRestorable(routeName = this.current) {
        const route = String(routeName || "").trim();
@@ -2133,7 +2417,7 @@
          LocalStore.remove(WEBOS_RESUME_ROUTE_KEY);
          return;
        }
-@@ -62,7 +63,7 @@
+@@ -63,7 +64,7 @@
        }
      },
      consumeWebOsResumeRoute() {
@@ -2142,6 +2426,43 @@
          return null;
        }
        const snapshot = LocalStore.get(WEBOS_RESUME_ROUTE_KEY, null);
+--- a/js/ui/screens/collection/collectionEditorScreen.js
++++ b/js/ui/screens/collection/collectionEditorScreen.js
+@@ -602,14 +602,14 @@
+                 folderReorder.movingId === folder.id
+                   ? `<button type="button" class="collections-action collections-focusable"
+                       data-focus-key="folder:${escapeHtml(folder.id)}:reorder" data-action="folderDone" data-index="${index}">
+-                      <span class="material-icons" aria-hidden="true">check</span>
++                      ${globalThis.__NUVIO_PS5__ ? "" : '<span class="material-icons" aria-hidden="true">check</span>'}
+                       <span class="reorder-done-label">${escapeHtml(t("collections_done", "Done"))}</span>
+                     </button>`
+                   : folderReorder.locked
+                     ? ""
+                     : `<button type="button" class="collections-action collections-focusable"
+                       data-focus-key="folder:${escapeHtml(folder.id)}:reorder" data-action="folderReorder" data-index="${index}">
+-                      <span class="material-icons" aria-hidden="true">reorder</span>
++                      ${globalThis.__NUVIO_PS5__ ? "Move" : '<span class="material-icons" aria-hidden="true">reorder</span>'}
+                     </button>
+                     <button type="button" class="collections-action collections-focusable"
+                       data-focus-key="folder:${escapeHtml(folder.id)}" data-action="editFolder" data-index="${index}">
+@@ -745,7 +745,7 @@
+                 this.reorderSourceKeys?.get(source) === sourceMovingKey
+                   ? `<button type="button" class="collections-action collections-focusable"
+                       data-focus-key="source:${index}:reorder" data-action="sourceDone" data-index="${index}">
+-                      <span class="material-icons" aria-hidden="true">check</span>
++                      ${globalThis.__NUVIO_PS5__ ? "" : '<span class="material-icons" aria-hidden="true">check</span>'}
+                       <span class="reorder-done-label">${escapeHtml(t("collections_done", "Done"))}</span>
+                     </button>`
+                   : sourceReorderLocked
+@@ -760,7 +760,7 @@
+                       }
+                       <button type="button" class="collections-action collections-focusable"
+                               data-focus-key="source:${index}:reorder" data-action="sourceReorder" data-index="${index}">
+-                        <span class="material-icons" aria-hidden="true">reorder</span>
++                        ${globalThis.__NUVIO_PS5__ ? "Move" : '<span class="material-icons" aria-hidden="true">reorder</span>'}
+                       </button>
+                       <button type="button" class="collections-action collections-focusable collections-action-danger"
+                               data-focus-key="source:${index}:remove" data-action="sourceRemove" data-index="${index}">
 --- a/js/ui/screens/collection/folderDetailScreenHelpers-02-build-fallback-streaming-sources.js
 +++ b/js/ui/screens/collection/folderDetailScreenHelpers-02-build-fallback-streaming-sources.js
 @@ -188,7 +188,9 @@
@@ -2167,7 +2488,7 @@
    url.searchParams.set("sort_by", String(source.sortBy || "rank"));
 --- a/js/ui/screens/detail/metaDetailsScreenMethods-03-load-detail.js
 +++ b/js/ui/screens/detail/metaDetailsScreenMethods-03-load-detail.js
-@@ -190,7 +190,8 @@
+@@ -210,7 +210,8 @@
        } else {
          this.seriesRatingsBySeason = {};
        }
@@ -2176,7 +2497,7 @@
 +        ? this.getEpisodeFocusDescriptor(this.params.ps5ReturnEpisodeVideoId) : undefined);
        this.isLoadingDetail = false;
        void this.refreshLibraryMembership(token);
-       this.maybeAutoOpenContinueWatchingStream();
+       this.refreshRatingSource();
 --- a/js/ui/screens/detail/metaDetailsScreenMethods-05-resolve-initial-selected-season.js
 +++ b/js/ui/screens/detail/metaDetailsScreenMethods-05-resolve-initial-selected-season.js
 @@ -278,6 +278,7 @@
@@ -2198,17 +2519,17 @@
            {},
 --- a/js/ui/screens/detail/metaDetailsScreenMethods-07-merge-stream-items.js
 +++ b/js/ui/screens/detail/metaDetailsScreenMethods-07-merge-stream-items.js
-@@ -247,6 +247,7 @@
+@@ -250,6 +250,7 @@
                    <span>${escapeHtml(playLabel)}</span>
                  </button>
-                 ${LayoutPreferences.get().randomEpisodeEnabled && ["series", "tv"].includes(String(this.params?.itemType || meta.type).toLowerCase()) ? `<button class="series-secondary-btn focusable" data-action="shuffleEpisodes" aria-label="${escapeAttribute(t("random_episode_title"))}">${escapeHtml(t(detailShuffleSettings(this).enabled ? (detailShuffleSettings(this).includeWatched ? "shuffle_enabled_all" : "shuffle_enabled_unwatched") : "random_episode_title"))}</button>` : ""}
+                 ${showShuffleButton ? `<button class="series-secondary-btn focusable" data-action="shuffleEpisodes" aria-label="${escapeAttribute(t("random_episode_title"))}">${escapeHtml(t(shuffleSettings.enabled ? (shuffleSettings.includeWatched ? "shuffle_enabled_all" : "shuffle_enabled_unwatched") : "random_episode_title"))}</button>` : ""}
 +                ${globalThis.__NUVIO_PS5__ ? '<button class="series-secondary-btn focusable" data-action="ps5PlayOptions">Play options</button>' : ""}
                  ${this.getActiveResumeProgress() ? `<button class="series-secondary-btn focusable" data-action="playFromBeginning">${escapeHtml(t("detail.playFromBeginning", {}, "Play from Beginning"))}</button>` : ""}
                  <button class="series-circle-btn focusable${this.isSavedInLibrary ? " is-library-selected" : ""}" data-action="toggleLibrary">
                    ${renderLibraryGlyph(this.isSavedInLibrary)}
 --- a/js/ui/screens/detail/metaDetailsScreenMethods-08-render-external-ratings-row.js
 +++ b/js/ui/screens/detail/metaDetailsScreenMethods-08-render-external-ratings-row.js
-@@ -77,6 +77,7 @@
+@@ -89,6 +89,7 @@
            </div>
            <div class="row">
              <div class="card focusable" data-action="playDefault">${isSeries ? t("detail.playNextEpisode", {}, "Play Next Episode") : t("detail.play", {}, "Play")}</div>
@@ -2247,7 +2568,7 @@
            if (!current()) return false;
 --- a/js/ui/screens/detail/metaDetailsScreenMethods-15-refresh-episode-playback-state.js
 +++ b/js/ui/screens/detail/metaDetailsScreenMethods-15-refresh-episode-playback-state.js
-@@ -79,17 +79,7 @@
+@@ -84,17 +84,7 @@
            !current()
          )
            return false;
@@ -2280,7 +2601,7 @@
        if (action === "playDefault") {
          await this.playDefaultFromHero();
          return;
-@@ -430,15 +435,7 @@
+@@ -435,15 +440,7 @@
              !current()
            )
              return false;
@@ -2299,9 +2620,9 @@
          if (!isSeries && this.meta?.ids?.trakt) {
 --- a/js/ui/screens/home/homeContinueWatchingLoad.js
 +++ b/js/ui/screens/home/homeContinueWatchingLoad.js
-@@ -83,11 +83,11 @@
-       }).slice(0, CW_MAX_NEXT_UP_LOOKUPS);
-       const shouldShowLoading = Boolean((this.continueWatching?.length || 0) + (this.nextUpProgressCandidates?.length || 0));
+@@ -139,11 +139,11 @@
+         (this.continueWatching?.length || 0) + (this.nextUpProgressCandidates?.length || 0) + (this.olderNextUpItems?.length || 0)
+       );
        const initialContinueWatchingPending = !this.continueWatchingInitialResolved;
 -      // Publish usable local progress while the cold pull runs, like Android.
 -      // Only an empty local result needs to wait for the authoritative pull.
@@ -2314,7 +2635,7 @@
          (startupSyncPullPromise || startupSyncCompletedDuringLoad) &&
          !progressErrors.all &&
          !progressErrors.recent
-@@ -95,7 +95,7 @@
+@@ -151,7 +151,7 @@
        const previousDisplaySignature = buildContinueWatchingSignature(this.continueWatchingDisplay);
        const previousHeroIdentity = buildHeroIdentity(this.heroItem);
        const previousLoadingState = Boolean(this.continueWatchingLoading);
@@ -2323,7 +2644,7 @@
          const refreshAfterStartupPull = () => {
            if (!isCurrentHomeContinueWatchingLoad()) {
              return;
-@@ -140,8 +140,6 @@
+@@ -196,8 +196,6 @@
          } else if (startupSyncCompletedDuringLoad) {
            refreshAfterStartupPull();
          }
@@ -2334,7 +2655,7 @@
            this.requestBackgroundRender();
 --- a/js/ui/screens/home/homeDomUpdate.js
 +++ b/js/ui/screens/home/homeDomUpdate.js
-@@ -246,6 +246,13 @@
+@@ -294,6 +294,13 @@
    source.innerHTML = markup;
    const canUpdate = incremental && hasMountedHomeDom(container);
    if (canUpdate) {
@@ -2350,9 +2671,9 @@
      releasePosters(container);
 --- a/js/ui/screens/home/homeScreenHelpers-09-normalize-continue-watching-item.js
 +++ b/js/ui/screens/home/homeScreenHelpers-09-normalize-continue-watching-item.js
-@@ -197,6 +197,14 @@
- import { resolveImdbRating } from "./homeScreenHelpers-01-modern-sidebar-pill-auto-collapse-ms.js";
- import { formatEpisodeCode } from "./homeScreenHelpers-05-normalize-collection-folder-item.js";
+@@ -199,6 +199,14 @@
+ 
+ export const NORMALIZED_CW_SYMBOL = Symbol("nuvio.normalizedContinueWatchingItem");
  
 +function toOptionalContinueWatchingInt(value) {
 +  if (value == null || value === "" || typeof value === "boolean") {
@@ -2365,7 +2686,7 @@
  export function normalizeContinueWatchingItem(item) {
    if (!item) {
      return null;
-@@ -212,8 +220,8 @@
+@@ -217,8 +225,8 @@
      id: String(item.contentId || item.id || "").trim(),
      contentId: String(item.contentId || item.id || "").trim(),
      videoId: item.videoId || null,
@@ -2378,7 +2699,7 @@
      type,
 --- a/js/ui/screens/home/homeScreenMethods-06-get-hero-source-from-focus-state.js
 +++ b/js/ui/screens/home/homeScreenMethods-06-get-hero-source-from-focus-state.js
-@@ -63,7 +63,55 @@
+@@ -78,7 +78,55 @@
        if (!contentId) {
          return false;
        }
@@ -2435,12 +2756,12 @@
      },
      getContinueWatchingMenuOptions() {
        const item = this.getContinueWatchingMenuItem();
-@@ -78,7 +126,7 @@
-           label: t("cw_action_go_to_details", {}, "Go to details")
+@@ -94,7 +142,7 @@
          });
        }
--      if (!isCloud && this.showContinueWatchingManualPlayOption) {
-+      if (!isCloud && (globalThis.__NUVIO_PS5__ || this.showContinueWatchingManualPlayOption)) {
+       // Android offers manual source selection only while auto-play would pick one.
+-      if (!isCloud && isAutoPlayEffectivelyEnabled(PlayerSettingsStore.get())) {
++      if (!isCloud && (globalThis.__NUVIO_PS5__ || isAutoPlayEffectivelyEnabled(PlayerSettingsStore.get()))) {
          options.push({ action: "playManually", label: t("play_manually", {}, "Play manually") });
        }
        if (!item.isNextUp) {
@@ -2662,32 +2983,12 @@
        const continueWatchingEnabled = this.layoutPrefs?.continueWatchingEnabled !== false;
        this.continueWatchingInitialResolved = !continueWatchingEnabled || this.continueWatchingHydratedFromSnapshot;
        // Keep a focusable CW row in the first Home paint while the cold source is
---- a/js/ui/screens/onboarding/essentialAddonSetupScreen.js
-+++ b/js/ui/screens/onboarding/essentialAddonSetupScreen.js
-@@ -34,7 +34,7 @@
-       </main>`;
-     this.onKeyDownBound = this.onKeyDown.bind(this);
-     this.onClickBound = this.onClick.bind(this);
--    document.addEventListener("keydown", this.onKeyDownBound);
-+    if (!globalThis.__NUVIO_PS5__) document.addEventListener("keydown", this.onKeyDownBound);
-     this.container.addEventListener("click", this.onClickBound);
-     ScreenUtils.setInitialFocus(this.container);
-   },
 --- a/js/ui/screens/onboarding/experienceModeSelectionScreen.js
 +++ b/js/ui/screens/onboarding/experienceModeSelectionScreen.js
-@@ -36,7 +36,7 @@
-     this.render();
-     this.onKeyDownBound = this.onKeyDown.bind(this);
-     this.onClickBound = this.onClick.bind(this);
--    document.addEventListener("keydown", this.onKeyDownBound);
-+    if (!globalThis.__NUVIO_PS5__) document.addEventListener("keydown", this.onKeyDownBound);
-     this.container.addEventListener("click", this.onClickBound);
-     ScreenUtils.setInitialFocus(this.container);
-   },
-@@ -105,6 +105,14 @@
-     if (node.dataset.layout) await this.chooseLayout(node.dataset.layout);
+@@ -104,6 +104,14 @@
    },
  
+   // FocusEngine owns Back: as on Android TV, the layout step leaves onboarding like the mode step.
 +  consumeBackRequest() {
 +    if (!globalThis.__NUVIO_PS5__ || this.step !== "layout") return false;
 +    this.step = "mode";
@@ -2697,11 +2998,11 @@
 +  },
 +
    async onKeyDown(event) {
-     const key = event.key;
-     if (["ArrowLeft", "ArrowRight"].includes(key)) {
+     const code = Number(event?.keyCode || 0);
+     if (code === 37 || code === 39) {
 --- a/js/ui/screens/player/playerScreenMethods-01-mount.js
 +++ b/js/ui/screens/player/playerScreenMethods-01-mount.js
-@@ -8,6 +8,7 @@
+@@ -11,6 +11,7 @@
  export function createPlayerScreenMethods01() {
    const {
      PlayerController,
@@ -2709,15 +3010,15 @@
      shouldAllowNativePlaybackDuringStartupAudioGate,
      ASPECT_MODE_DEFINITIONS,
      ensureWebOsImageProxyReady,
-@@ -75,6 +76,7 @@
+@@ -87,6 +88,7 @@
            this.webOsClockSettingsSubscription = null;
          }
        }
 +      this.ps5NativeNextEpisode = false;
        this.params = params;
        this.streamLinkCacheProfileId = activeStreamLinkProfile();
-       this.trackPreferenceContentId = this.getTrackPreferenceContentId();
-@@ -175,6 +177,15 @@
+       // Android: a link reopened from the reuse-last-link cache is fetched again after an error.
+@@ -203,6 +205,15 @@
  
        this.renderPlayerUi();
        this.bindPlayerExitCleanup();
@@ -2735,7 +3036,7 @@
          this.loadPartyProfile();
 --- a/js/ui/screens/player/playerScreenMethods-06-handle-post-play-key.js
 +++ b/js/ui/screens/player/playerScreenMethods-06-handle-post-play-key.js
-@@ -294,12 +294,17 @@
+@@ -298,12 +298,17 @@
        if (!streamCandidate?.id || !prefContentId || streamCandidate.partyShared || streamCandidate.raw?.partyShared) {
          return;
        }
@@ -2757,7 +3058,7 @@
  }
 --- a/js/ui/screens/player/playerScreenMethods-22-should-show-next-episode-card.js
 +++ b/js/ui/screens/player/playerScreenMethods-22-should-show-next-episode-card.js
-@@ -268,6 +268,7 @@
+@@ -289,6 +289,7 @@
        return this.nextEpisodeLaunching && Number(token) === Number(this.nextEpisodeLaunchToken) && Router.getCurrent() === "player";
      },
      async runNextEpisodeCountdown(token, selectedStream) {
@@ -2767,7 +3068,7 @@
        this.nextEpisodeCardSourceName = sourceName;
 --- a/js/ui/screens/player/playerScreenMethods-23-maybe-autoplay-next-episode.js
 +++ b/js/ui/screens/player/playerScreenMethods-23-maybe-autoplay-next-episode.js
-@@ -177,6 +177,7 @@
+@@ -182,6 +182,7 @@
        return streamItems;
      },
      getCurrentStreamBingeGroup() {
@@ -2782,10 +3083,10 @@
  import * as internals from "./playerScreenContext.js";
 +import { ProfileManager } from "../../../core/profile/profileManager.js";
 +import { Router } from "../../navigation/router.js";
+ import { computeOpenSubtitlesHash } from "../../../core/player/openSubtitlesHash.js";
  
  export function createPlayerScreenMethods68() {
-   const {
-@@ -13,13 +15,85 @@
+@@ -14,18 +16,91 @@
    } = internals;
  
    return {
@@ -2826,7 +3127,7 @@
        this.subtitleLoading = true;
  
        const sidecarSubtitles = this.collectStreamSidecarSubtitles();
-       const subtitleLookup = this.buildSubtitleLookupContext();
+       let subtitleLookup = this.buildSubtitleLookupContext();
 +      const ps5 = globalThis.__NUVIO_PS5__;
 +      const params = this.params, mount = this.playerMountToken;
 +      const routeParams = ps5 ? Router.currentParams : null;
@@ -2870,10 +3171,25 @@
 +        }
 +        this.refreshTrackDialogs();
 +      };
+       const playbackUrl = String(this.activePlaybackUrl || "").trim();
+       const currentCandidate = typeof this.getCurrentStreamCandidate === "function" ? this.getCurrentStreamCandidate() : null;
+       // Android TV computes the OpenSubtitles hash only when the stream did not carry one,
+       // and sends it with the same subtitle request.
+       if (
++        !ps5 &&
+         subtitleLookup.id &&
+         subtitleLookup.type &&
+         !subtitleLookup.videoHash &&
+@@ -42,7 +117,7 @@
+           subtitleLookup = this.buildSubtitleLookupContext();
+         }
+       }
+-      if (requestToken !== this.subtitleLoadToken) {
++      if (!current()) {
+         return;
+       }
        try {
-         this.subtitles = this.mergeSubtitleCandidates(sidecarSubtitles, []);
-         this.refreshTrackDialogs();
-@@ -33,6 +107,11 @@
+@@ -58,6 +133,11 @@
                subtitleLookup.id,
                subtitleLookup.videoId || null,
                {
@@ -2885,7 +3201,7 @@
                  season: subtitleLookup.season,
                  episode: subtitleLookup.episode,
                  title: subtitleLookup.title,
-@@ -47,39 +126,18 @@
+@@ -72,39 +152,18 @@
            console.error("Subtitle fetch failed", error);
          }
  
@@ -2929,27 +3245,48 @@
            this.subtitleLoading = false;
            this.refreshTrackDialogs();
            this.reapplyPendingWebOsAddonSubtitle?.();
+--- a/js/ui/screens/plugin/addonOrderScreen.js
++++ b/js/ui/screens/plugin/addonOrderScreen.js
+@@ -78,11 +78,12 @@
+             locked
+               ? ""
+               : `<button type="button"
++                    aria-label="${isMoving ? escapeHtml(t("collections_done", "Done")) : "Move"}"
+                     class="catalog-order-action catalog-order-reorder addon-order-focusable"
+                     data-index="${index}" data-url="${escapeHtml(addon.url)}"
+                     data-action="${isMoving ? "done" : "reorder"}"
+                     tabindex="-1">
+-                  <span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>
++                  ${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}
+                   ${isMoving ? `<span class="catalog-order-done-label">${escapeHtml(t("collections_done", "Done"))}</span>` : ""}
+                 </button>`
+           }
 --- a/js/ui/screens/plugin/catalogOrderScreen.js
 +++ b/js/ui/screens/plugin/catalogOrderScreen.js
-@@ -181,14 +181,16 @@
-           </div>
-           <div class="catalog-order-card-actions">
-             <button type="button"
-+                    aria-label="Move up"
-                     class="catalog-order-action ${item.canMoveUp ? "catalog-order-focusable" : "is-disabled"}"
-                     ${item.canMoveUp ? `data-row="${index}" data-col="0" data-action="up" data-key="${escapeHtml(item.key)}" tabindex="-1"` : 'tabindex="-1" aria-disabled="true"'}>
--              <span class="material-icons" aria-hidden="true">arrow_upward</span>
-+              ${globalThis.__NUVIO_PS5__ ? "Move up" : '<span class="material-icons" aria-hidden="true">arrow_upward</span>'}
-             </button>
-             <button type="button"
-+                    aria-label="Move down"
-                     class="catalog-order-action ${item.canMoveDown ? "catalog-order-focusable" : "is-disabled"}"
-                     ${item.canMoveDown ? `data-row="${index}" data-col="1" data-action="down" data-key="${escapeHtml(item.key)}" tabindex="-1"` : 'tabindex="-1" aria-disabled="true"'}>
--              <span class="material-icons" aria-hidden="true">arrow_downward</span>
-+              ${globalThis.__NUVIO_PS5__ ? "Move down" : '<span class="material-icons" aria-hidden="true">arrow_downward</span>'}
-             </button>
-             <button type="button"
-                     class="catalog-order-action catalog-order-focusable catalog-order-toggle${item.isDisabled ? " is-disabled-state" : ""}"
+@@ -248,11 +248,12 @@
+         }
+ 
+         const reorderControl = item.isPinnedToTop
+-          ? `<span class="catalog-order-action catalog-order-pinned-mark" aria-hidden="true"><span class="material-icons">lock</span></span>`
++          ? `<span class="catalog-order-action catalog-order-pinned-mark" aria-hidden="true">${globalThis.__NUVIO_PS5__ ? '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>' : '<span class="material-icons">lock</span>'}</span>`
+           : `<button type="button"
++                    aria-label="${isMoving ? escapeHtml(t("common.done", "Done")) : "Move"}"
+                     class="catalog-order-action catalog-order-reorder ${reorderLocked ? "is-disabled" : "catalog-order-focusable"}"
+                     ${reorderLocked ? 'tabindex="-1" aria-disabled="true"' : `data-row="${index}" data-col="0" data-action="${isMoving ? "done" : "reorder"}" data-key="${escapeHtml(item.key)}" tabindex="-1"`}>
+-              <span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>
++              ${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}
+               ${isMoving ? `<span class="catalog-order-done-label">${escapeHtml(t("common.done", "Done"))}</span>` : ""}
+             </button>`;
+ 
+@@ -291,7 +292,7 @@
+           </section>
+         </main>
+         <div class="catalog-order-pinned-notice hidden" role="status">
+-          <span class="material-icons" aria-hidden="true">lock</span>
++          ${globalThis.__NUVIO_PS5__ ? '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>' : '<span class="material-icons" aria-hidden="true">lock</span>'}
+           <span>${escapeHtml(t("catalog_order_pin_to_move_toast", "Remove pin to top from collection to move"))}</span>
+         </div>
+       </div>
 --- a/js/ui/screens/search/searchScreenMethods-01-get-route-state-key.js
 +++ b/js/ui/screens/search/searchScreenMethods-01-get-route-state-key.js
 @@ -1,4 +1,5 @@
@@ -2969,7 +3306,7 @@
          this.render();
        });
      },
-@@ -179,11 +184,15 @@
+@@ -181,11 +186,15 @@
          console.warn("Search sidebar profile failed to load", err);
          return null;
        });
@@ -2990,7 +3327,7 @@
        }
        this.sidebarExpanded = false;
        this.focusZone = "content";
-@@ -231,6 +240,7 @@
+@@ -233,6 +242,7 @@
        // completes. Paint the Smart TV shell now so the native input and sidebar
        // remain usable while the row request runs in the background.
        this.render();
@@ -3050,8 +3387,8 @@
                    data-action="searchInput"
 --- a/js/ui/screens/search/searchScreenMethods-06-activate-action-node.js
 +++ b/js/ui/screens/search/searchScreenMethods-06-activate-action-node.js
-@@ -317,7 +317,12 @@
-       }
+@@ -354,7 +354,12 @@
+       return true;
      },
      consumeBackRequest() {
 -      return this.closePosterOptionsMenu();
@@ -3064,6 +3401,17 @@
      },
      cleanup() {
        this.loadToken = (this.loadToken || 0) + 1;
+--- a/js/ui/screens/settings/settingsIntegrationDetailMdblist.js
++++ b/js/ui/screens/settings/settingsIntegrationDetailMdblist.js
+@@ -95,7 +95,7 @@
+   const reorderButton = (provider, disabled) => {
+     const isMoving = movingProvider === provider;
+     const key = isMoving ? `integration:mdblist:done:${provider}` : `integration:mdblist:reorder:${provider}`;
+-    return `<button class="settings-action-row settings-mdb-order-reorder${disabled && !isMoving ? " is-disabled" : " settings-content-focusable focusable"}${isMoving ? " is-moving" : ""}" data-zone="content" ${this.registerAction(key, this.actionMap.get(key))} ${disabled && !isMoving ? 'disabled aria-disabled="true"' : ""} aria-label="${internals.escapeAttribute(isMoving ? t("collections_done", "Done") : t("cd_reorder", "Reorder"))}"><span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>${isMoving ? `<span class="reorder-done-label">${internals.escapeHtml(t("collections_done", "Done"))}</span>` : ""}</button>`;
++    return `<button class="settings-action-row settings-mdb-order-reorder${disabled && !isMoving ? " is-disabled" : " settings-content-focusable focusable"}${isMoving ? " is-moving" : ""}" data-zone="content" ${this.registerAction(key, this.actionMap.get(key))} ${disabled && !isMoving ? 'disabled aria-disabled="true"' : ""} aria-label="${internals.escapeAttribute(isMoving ? t("collections_done", "Done") : t("cd_reorder", "Reorder"))}">${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}${isMoving ? `<span class="reorder-done-label">${internals.escapeHtml(t("collections_done", "Done"))}</span>` : ""}</button>`;
+   };
+ 
+   return `
 --- a/js/ui/screens/settings/settingsScreenHelpers-04-row-icons.js
 +++ b/js/ui/screens/settings/settingsScreenHelpers-04-row-icons.js
 @@ -168,7 +168,9 @@
@@ -3097,7 +3445,7 @@
    };
 --- a/js/ui/screens/settings/settingsScreenMethods-14-activate-focused.js
 +++ b/js/ui/screens/settings/settingsScreenMethods-14-activate-focused.js
-@@ -153,7 +153,7 @@
+@@ -186,7 +186,7 @@
  
        if (this.textDialog) {
          const activeField = document.activeElement?.matches?.("[data-text-dialog-role='field']");
@@ -3108,7 +3456,7 @@
            this.dialogFocusIndex = clamp(this.dialogFocusIndex + delta, 0, this.getTextDialogMaxFocusIndex());
 --- a/js/ui/screens/settings/settingsScreenPlaybackActions-01.js
 +++ b/js/ui/screens/settings/settingsScreenPlaybackActions-01.js
-@@ -199,7 +199,8 @@
+@@ -232,7 +232,8 @@
    this.actionMap.set("playback:autoStreamSource", () => {
      this.openOptionDialog({
        title: t("autoplay_scope", {}, "Auto-play Source Scope"),
@@ -3141,7 +3489,7 @@
        ScreenUtils.show(this.container);
 --- a/js/ui/screens/stream/streamScreenMethods-04-load-streams.js
 +++ b/js/ui/screens/stream/streamScreenMethods-04-load-streams.js
-@@ -279,7 +279,7 @@
+@@ -293,7 +293,7 @@
            const maxCardIndex = Math.max(0, visibleStreams.length - 1);
            let initialIndex = clamp(Number(this.focusState?.row ?? this.focusState?.index ?? 0), 0, maxCardIndex);
            const preferred = String(this.params?.preferredStreamId || "").trim();
@@ -3152,34 +3500,23 @@
                initialIndex = prefIdx;
 --- a/js/ui/screens/stream/streamScreenMethods-09-render.js
 +++ b/js/ui/screens/stream/streamScreenMethods-09-render.js
-@@ -26,13 +26,17 @@
+@@ -26,7 +26,7 @@
        const previousFocusedIndex = Number(this.focusState?.row);
        // New earlier sources replace the initial first result. Once the user
        // navigates (or returns from playback), retain the selected identity.
 -      const holdFirstResult = this.focusState?.zone === "card" && previousFocusedIndex === 0 && !this.streamUserMovedFocus;
 +      const holdFirstResult = !globalThis.__NUVIO_PS5__ && this.focusState?.zone === "card" && previousFocusedIndex === 0 && !this.streamUserMovedFocus;
-+      const previousStreams = this.renderedStreamListStreams || [];
-+      const previousKeys = previousVirtualModel?.keys || this.getStreamVirtualKeys(
-+        this.addonFilter === "all" ? previousStreams : previousStreams.filter((s) => s.addonName === this.addonFilter)
-+      );
-       const previousFocusedKey =
--        previousVirtualModel &&
-+        this.focusState?.zone === "card" &&
-         Number.isInteger(previousFocusedIndex) &&
-         previousFocusedIndex >= 0 &&
--        previousFocusedIndex < previousVirtualModel.keys.length
--          ? previousVirtualModel.keys[previousFocusedIndex]
-+        previousFocusedIndex < previousKeys.length
-+          ? previousKeys[previousFocusedIndex]
-           : "";
-       if (previousVirtualModel && !holdFirstResult && !this.streamVirtualFocusReset && Number(this.listScrollTop || 0) > 0) {
-         const previousAnchorIndex = findStreamVirtualIndex(previousVirtualModel.offsets, Number(this.listScrollTop || 0));
-@@ -67,7 +71,7 @@
-       // cards interactive while their images warm in the background; the card
-       // renderer already has a text fallback for a missing logo.
-       const virtualizedStreamList = Boolean(this.shouldUseStreamVirtualization(allStreams) && filtered.length);
--      if (virtualizedStreamList && previousFocusedKey && !holdFirstResult && !this.streamVirtualFocusReset) {
-+      if (previousFocusedKey && !holdFirstResult && !this.streamVirtualFocusReset) {
-         const nextKeys = this.getStreamVirtualKeys(filtered);
-         const nextFocusedIndex = nextKeys.indexOf(previousFocusedKey);
-         if (nextFocusedIndex >= 0) {
+       // The eager (non-virtualized) list keeps the streams of its last render,
+       // so a late source sorted above the focused card cannot shift focus onto
+       // a different stream.
+--- a/package.json
++++ b/package.json
+@@ -2,7 +2,7 @@
+   "name": "nuvio-tv-smart",
+   "private": true,
+   "type": "module",
+-  "version": "1.5.6",
++  "version": "0.2.0-alpha.9",
+   "engines": {
+     "node": "^22.22.3 || ^24.15.0 || >=26.0"
+   },
