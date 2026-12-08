@@ -1165,7 +1165,7 @@
  }
  
  #include <cstdio>
-@@ -377,7 +381,36 @@
+@@ -377,7 +381,37 @@
  
  } // namespace
  
@@ -1189,7 +1189,8 @@
 +        (ended || (!pb_prebuffer_hold && !readerStalled()));
 +    double position = playback ? playback->getPositionSeconds() : 0.0;
 +    const double duration = playback ? playback->getDurationSeconds() : 0.0;
-+    if (ended && position >= duration - 2.0) position = duration;
++    if ((ended && position >= duration - 2.0) ||
++        (evo_pb_is_finished() && duration > 0.0 && position >= duration - 15.0)) position = duration;
 +    return evo_webui_next_episode(position, duration, NowMs(),
 +        playback && !playback->isPaused() && !evo_pb_is_paused(), visible, action);
 +}
@@ -1202,7 +1203,7 @@
      if (m_osdVisibilityAlpha > 0 || m_showStatsForNerds || g_skip.shown >= 0) {
          return true;
      }
-@@ -415,6 +448,17 @@
+@@ -415,6 +449,17 @@
  }
  
  void PlayerScreen::onExit() {
@@ -1220,7 +1221,7 @@
      StatefulScreen::onExit();
  }
  
-@@ -431,6 +475,14 @@
+@@ -431,6 +476,14 @@
      // Scrub hold update
      playback->updateScrubHold(held);
  
@@ -1235,7 +1236,7 @@
      if (pressed & PadButtons::Cross) {
          uint64_t now = NowMs();
          if (now - m_lastPlayPauseToggleMs >= 150) {
-@@ -442,6 +494,14 @@
+@@ -442,6 +495,14 @@
          return true;
      }
      if (pressed & PadButtons::Circle) {
@@ -1250,7 +1251,7 @@
          // Stop playback confirmation prompt
          if (screenMgr) {
              screenMgr->navigateTo(ScreenId::ExitConfirm);
-@@ -460,6 +520,18 @@
+@@ -460,6 +521,18 @@
          return true;
      }
      if (pressed & PadButtons::Triangle) {
@@ -1269,7 +1270,7 @@
          /* While the skip button is up (or just after an automatic skip), Triangle is that button. */
          if (skip_press(playback, playback->getSource(), NowMs())) return true;
          /* Aspect ratio, as it has always been on this screen. */
-@@ -474,10 +546,35 @@
+@@ -474,10 +547,35 @@
          (pressed & (PadButtons::L1 | PadButtons::R1 | PadButtons::Left | PadButtons::Right)))
          return true;
      if (pressed & PadButtons::L1) {
@@ -1305,7 +1306,7 @@
          playback->jumpChapter(1);
          return true;
      }
-@@ -576,8 +673,7 @@
+@@ -576,8 +674,7 @@
      }
      std::snprintf(prospero_subtitle_external_label, sizeof prospero_subtitle_external_label,
                    "%s", label.c_str());
@@ -1315,7 +1316,7 @@
      evo_osubs_set_active(idx);
      evo_osubs_remember(path, label.c_str());
      char msg[96];
-@@ -612,7 +708,7 @@
+@@ -612,7 +709,7 @@
      uint64_t now = NowMs();
  
      /* #219: the skip button, or the automatic skip, for any file with intro / credits marks. */
@@ -1324,7 +1325,7 @@
  
      /* "Up next": only for a media-server item with a timeline. */
      {
-@@ -641,7 +737,24 @@
+@@ -641,7 +738,24 @@
       * stays set for as long as the finished file is open, so the OSD stays up
       * until something actually changes (a seek back clears it).
       */
@@ -1349,7 +1350,7 @@
  
      /*
       * Ask the playback engine whether it is paused, not the state machine.
-@@ -664,16 +777,16 @@
+@@ -664,16 +778,16 @@
      /* Say so once when the server stops the picture, and once when it is back.
       * Raised here rather than in the reader, which stalls long before anyone
       * can see it: the read-ahead keeps playing for half a minute. */
@@ -1372,7 +1373,7 @@
                               (!video_frame_loaded || g_pp_pb.seek_discarding ||
                                pb_prebuffer_hold || stalled);
      if (isBuffering) {
-@@ -682,6 +795,7 @@
+@@ -682,6 +796,7 @@
  
      bool wantsControls = playback->isMusicMode() || ended ||
                           ((now - m_controlsLastUsedMs < 3500) || reallyPaused || m_showStatsForNerds) ||
@@ -1380,7 +1381,7 @@
                           playback->isScrubbing() || isBuffering;
  
      if (playback->isScrubbing()) {
-@@ -885,6 +999,11 @@
+@@ -885,6 +1000,11 @@
                                              sizeof(secondarySubText));
      }
  
@@ -1392,7 +1393,7 @@
      if (m_osdVisibilityAlpha > 0 && evo_rmlui_is_initialized()) {
          std::string titleStr, metaStr;
          /*
-@@ -908,7 +1027,9 @@
+@@ -908,7 +1028,9 @@
           * This overrides whatever the branches above chose: while the hold is
           * up, nothing else about the stream is the useful thing to show.
           */
@@ -1403,7 +1404,16 @@
              metaStr = "WAITING FOR THE SERVER...";
          else if (pb_prebuffer_hold)
              metaStr = "BUFFERING...";
-@@ -1156,7 +1277,12 @@
+@@ -1095,7 +1217,7 @@
+         p.percentage = playback->getPercentage();
+         p.paused = playback->isPaused() ? 1 : 0;
+         p.scrub_active = playback->isScrubbing() ? 1 : 0;
+-        p.loading = (!playback->isMusicMode() &&
++        p.loading = (!evo_pb_is_finished() && !playback->isMusicMode() &&
+                      (!video_frame_loaded || g_pp_pb.seek_discarding)) ? 1 : 0;
+         p.scrub_target = playback->getScrubTargetSeconds();
+         /* Scrub preview: ask the worker for the frame under the cursor and hand
+@@ -1156,7 +1278,12 @@
          p.subtitle2_color = prospero_secondary_color;
          p.subtitle_style = prospero_subtitle_style;
          p.chrome_hidden = 0;
@@ -1417,7 +1427,7 @@
          p.fps = perf_render_fps;
          p.debug_overlay = evo_fps_counter_enabled();
          p.music_mode = playback->isMusicMode() ? 1 : 0;
-@@ -1205,12 +1331,13 @@
+@@ -1205,12 +1332,13 @@
              p.ends_at = endsAtBuf;
          }
  
@@ -1432,7 +1442,7 @@
                 evo_rmlui_is_initialized()) {
          evo_playback_osd_params_t p;
          std::memset(&p, 0, sizeof(p));
-@@ -1232,14 +1359,120 @@
+@@ -1232,14 +1360,124 @@
          p.subtitle2_color = prospero_secondary_color;
          p.subtitle_style = prospero_subtitle_style;
          p.chrome_hidden = 1;
@@ -1494,10 +1504,14 @@
 +        m_nuvioWaitSince = 0;
 +        m_nuvioWaitReports = 0;
 +    }
-+    m_nuvioView = evo_webui_presentation_update(playback->getPositionSeconds(),
-+        playback->getDurationSeconds(), now, ready || m_playbackEnded, paused,
++    double position = playback->getPositionSeconds();
++    const double duration = playback->getDurationSeconds();
++    if (m_playbackEnded && duration > 0.0 && position >= duration - 15.0)
++        position = duration;
++    m_nuvioView = evo_webui_presentation_update(position,
++        duration, now, ready || m_playbackEnded, paused,
 +        m_showStatsForNerds || m_nextEpisodeState != 0, m_playbackEnded);
-+    evo_webui_presentation_clock(playback->getPositionSeconds(), playback->getDurationSeconds(),
++    evo_webui_presentation_clock(position, duration,
 +        m_nuvioClock, sizeof m_nuvioClock);
 +    m_nuvioRecommendation.clear();
 +    if (m_nuvioView.recommendation) {
@@ -1826,20 +1840,21 @@
      }
  
      m_playbackFsm.postEvent(PlaybackEvent::Play);
-@@ -1930,17 +1974,20 @@
+@@ -1930,18 +1974,20 @@
  void PlaybackController::seekTo(double targetSeconds) {
      if (!isActive() || targetSeconds < 0.0) return;
  
 -    m_resumeBaseOffset = targetSeconds;
 -    resume_base_offset_seconds = targetSeconds;
 -
+-    int64_t targetUs = static_cast<int64_t>(targetSeconds * 1000000.0);
 +    // The demuxer publishes the base only after a successful seek.
 +    // A refused request or worker timeout must retain the measured position.
 +    // An accepted in-place seek resumes the engine (restore_paused=0), so keep
 +    // the playback FSM aligned with Playing; a refused seek while paused must
-+    // leave the clock paused.
++    // leave the clock paused. prospero_request_inplace_seek arms seek_discarding
++    // with the clamped target before publishing prospero_seek_pending.
 +    const bool wasPaused = isPaused();
-     int64_t targetUs = static_cast<int64_t>(targetSeconds * 1000000.0);
      if (!prospero_request_inplace_seek(targetSeconds, 0)) {
 -        /* Refused: nothing will run the seek, so nothing would ever restart the
 -         * clock a scrub paused. Carry on playing where we are instead. */
@@ -1850,11 +1865,12 @@
 +        if (!wasPaused) pp_playback_resume(&g_pp_pb);
          return;
      }
+-    pp_playback_notify_seek_begin(&g_pp_pb, targetUs);
 +    if (wasPaused) m_playbackFsm.postEvent(PlaybackEvent::Play);
-     pp_playback_notify_seek_begin(&g_pp_pb, targetUs);
  }
  
-@@ -2214,6 +2261,8 @@
+ void PlaybackController::jumpChapter(int direction) {
+@@ -2214,6 +2260,8 @@
      std::string path = m_currentFilePath;
      double resumeAt = getPositionSeconds();
      bool wasPaused = isPaused();
@@ -1863,7 +1879,7 @@
  
      /* The whole source, not just its URL: reopening through startPlayback(path)
       * builds a bare-URL source, so a provider stream lost its title, identity and
-@@ -2233,6 +2282,7 @@
+@@ -2233,6 +2281,7 @@
      }
  
      if (!startPlaybackSource(savedSource, resumeAt)) {
@@ -1871,7 +1887,7 @@
          m_requestedAudioStream = -1;
          prospero_subtitle_requested_stream = -2;
          return false;
-@@ -2247,6 +2297,8 @@
+@@ -2247,6 +2296,8 @@
      prospero_subtitle_requested_stream = -2;
  
      if (wasPaused) setPaused(true);
@@ -2405,7 +2421,42 @@
  
  /* ---------------------------------------------------------------------------
   * TRANSITIONAL: playback-core decode context + flags + the app playback
-@@ -236,6 +246,16 @@
+@@ -148,6 +158,17 @@
+     player_paused = 1;
+     controls_last_used_ms = now_ms();
+ 
++    /* Arm the video seek-discard gate with the clamped target BEFORE exposing
++     * prospero_seek_pending to the demux thread so UI and demux cannot race or
++     * disagree on target_pts_us (which otherwise re-arms seek_discarding past
++     * EOF and re-pauses the presentation clock after the seek completes). */
++    if (g_pp_pb.active) {
++        pp_playback_notify_seek_begin(
++            &g_pp_pb,
++            (int64_t)(target_seconds * 1000000.0)
++        );
++    }
++
+     pthread_mutex_lock(
+         &prospero_seek_mutex
+     );
+@@ -199,10 +220,12 @@
+         &prospero_seek_mutex
+     );
+ 
+-    pp_playback_notify_seek_begin(
+-        &g_pp_pb,
+-        (int64_t)(target_seconds * 1000000.0)
+-    );
++    if (g_pp_pb.active) {
++        pp_playback_notify_seek_begin(
++            &g_pp_pb,
++            (int64_t)(target_seconds * 1000000.0)
++        );
++    }
+ 
+     /*
+      * Wait for the video decode thread to be out of the decoder before
+@@ -236,6 +259,16 @@
      }
  
      
@@ -2422,7 +2473,7 @@
      /*
       * Clear EOF immediately. This wakes the video and audio decoder
       * loops while the seek and queue reset are being completed.
-@@ -393,10 +413,7 @@
+@@ -393,10 +426,7 @@
           * target is dropped on the audio side too. Both clocks then restart
           * from the target and the picture resumes without waiting for audio.
           */
@@ -2434,7 +2485,7 @@
  
          audio_samples_played = 0;
          audio_samples_decoded = 0;
-@@ -438,6 +455,7 @@
+@@ -438,6 +468,7 @@
      }
  
      prospero_seek_in_progress = 0;
@@ -2442,7 +2493,19 @@
      video_decode_hold = 0;
  
      pp_playback_notify_seek_end(
-@@ -790,7 +808,7 @@
+@@ -772,6 +803,11 @@
+     if (!pb_rebuffer_enabled || !play_fmt || !play_fmt->pb ||
+         video_stream_index < 0 || demux_last_vdts == AV_NOPTS_VALUE)
+         return 1;
++    if (read_result == AVERROR_EOF && play_fmt->pb->error == 0) {
++        const int64_t size = avio_size(play_fmt->pb);
++        if (size > 0 && avio_tell(play_fmt->pb) >= size)
++            return 1;
++    }
+     if (read_result == AVERROR_EOF && media_duration_sec > 0.0) {
+         const AVStream *st = play_fmt->streams[video_stream_index];
+         const double at = demux_last_vdts * av_q2d(st->time_base) -
+@@ -790,7 +826,7 @@
      /* Through the parallel reader the player has already said so
       * (PlayerScreen watches the reader); one toast per outage, not two. */
      if (demux_recover_tries == 1 && !pio_open())
@@ -2451,7 +2514,7 @@
      const AVStream *st = play_fmt->streams[video_stream_index];
      char err[64];
      av_strerror(read_result, err, sizeof err);
-@@ -825,7 +843,7 @@
+@@ -825,7 +861,7 @@
          demux_catching_up &= ~1;
          demux_recovering = 0;
          if (!pio_open())
@@ -2460,7 +2523,7 @@
          return 0;
      }
      if (pkt->stream_index == audio_stream_index && (demux_catching_up & 2)) {
-@@ -868,7 +886,43 @@
+@@ -868,7 +904,43 @@
       * mid-playback rebuffer re-arms the hold and needs a fresh one. */
      long long prebuffer_deadline_ms = now_ms() + (long long)pb_prebuffer_max_ms;
  
@@ -2504,7 +2567,7 @@
          /*
           * Process seek requests before checking the paused state.
           */
-@@ -883,11 +937,28 @@
+@@ -883,11 +955,28 @@
           * demux_wait_for_room() bounds it, and it no longer exits on a pause -
           * that dropped the packet in hand, and a lost reference frame smears
           * the picture until the next keyframe. */
@@ -2533,7 +2596,7 @@
  
          if (read_result < 0) {
              if (!demux_read_is_final(read_result)) {
-@@ -898,7 +969,7 @@
+@@ -898,7 +987,7 @@
                  demux_gave_up_told = 1;
                  demux_recovering = 0;
                  evo_boot_log("demux: gave up after %d tries - stream stopped", demux_recover_tries);
@@ -2542,7 +2605,7 @@
              }
              /*
               * Keep the demux thread alive so seeking backward from EOF
-@@ -934,11 +1005,13 @@
+@@ -934,11 +1023,13 @@
               * Do not drop non-keyframes in demux — that freezes for a full GOP
               * (often every 1–2s). Cap queue by waiting only.
               */
@@ -2556,7 +2619,7 @@
  
              /* A seek arrived while waiting: this packet is from before it, and
               * the seek clears the queues anyway. Drop it; the loop top seeks. */
-@@ -957,10 +1030,12 @@
+@@ -957,10 +1048,12 @@
              pkt->stream_index ==
              audio_stream_index
          ) {
@@ -2571,31 +2634,33 @@
                  demux_thread_running &&
 --- a/projects/evoplayer/media/src/evo_playback.c
 +++ b/projects/evoplayer/media/src/evo_playback.c
-@@ -87,6 +87,7 @@
+@@ -87,6 +87,8 @@
   * a seek is the common trigger (#57). */
  int    g_pb_decode_fatal = 0;
  static int s_vdec_fatal_streak = 0;
 +static volatile int s_video_drained;
++static int s_eof_drained;
  #define EVO_VDEC_FATAL_STREAK_LIMIT 16
  int evo_pb_decode_fatal(void) { return g_pb_decode_fatal; }
  
-@@ -98,6 +99,7 @@
+@@ -98,6 +100,8 @@
  {
      g_pb_decode_fatal   = 0;
      s_vdec_fatal_streak = 0;
 +    s_video_drained = 0;
++    s_eof_drained = 0;
  }
  
  #ifdef EVO_APP_MODULE
-@@ -487,6 +489,7 @@
+@@ -487,6 +491,7 @@
  
  int decode_next_video_frame(void)
  {
-+    if (!video_decode_done) s_video_drained = 0;
++    if (!video_decode_done) { s_video_drained = 0; s_eof_drained = 0; }
      if (!video_decode_ready || player_paused) return 0;
  
      /*
-@@ -510,6 +513,7 @@
+@@ -510,6 +515,7 @@
          if (g_pb_decode_fatal)
              return 0;
          if (recv_ret >= 1) {
@@ -2603,22 +2668,40 @@
              double video_rel = 0.0;
              double audio_rel = 0.0;
              double behind = 0.0;
-@@ -707,6 +711,7 @@
+@@ -696,7 +702,6 @@
+              * so evo_vdec_receive() drains the tail, then stop. s_eof_drained
+              * re-arms as soon as the stream is no longer at EOF (seek/replay).
+              */
+-            static int s_eof_drained = 0;
+             if (!video_decode_done) {
+                 s_eof_drained = 0;
+                 usleep(100);
+@@ -706,6 +711,16 @@
+                 s_eof_drained = 1;
                  evo_vdec_send(g_vdec, NULL, 0, INT64_MIN);
                  continue;
-             }
++            }
 +            s_video_drained = 1;
++            /* A seek targeting at or past the last video frame discards every
++             * remaining frame until EOF. Release seek_discarding once drained
++             * (keeping hold_valid so the held snapshot stays intact) so audio
++             * output unparks, evo_pb_is_finished() becomes true, and the
++             * seeking spinner clears. */
++            if (g_pp_pb.seek_discarding) {
++                g_pp_pb.seek_discarding = 0;
++                g_pp_pb.seek_begin_ms = 0;
+             }
              return 0;
          }
- 
-@@ -778,6 +783,11 @@
+@@ -778,6 +793,12 @@
  int evo_pb_is_active(void)          { return video_decode_ready; }
  int evo_pb_is_paused(void)          { return player_paused; }
  int evo_pb_is_eof(void)            { return video_decode_done; }
 +int evo_pb_is_finished(void) {
 +    return video_decode_done && s_video_drained && !video_video_pending_pkt &&
 +        packet_queue_count(&video_packet_queue) == 0 &&
-+        packet_queue_count(&audio_packet_queue) == 0 && audio_queue_count == 0;
++        (!audio_decode_thread_running || packet_queue_count(&audio_packet_queue) == 0) &&
++        (!audio_thread_running || audio_queue_count == 0);
 +}
  double evo_pb_position_s(void)      { return prospero_media_clock_seconds(); }
  double evo_pb_duration_s(void)      { return media_duration_sec; }

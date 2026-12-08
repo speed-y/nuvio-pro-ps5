@@ -1588,7 +1588,7 @@ def configure_ui(ui):
     for name in ('NUVIO_SUPABASE_URL', 'NUVIO_SUPABASE_ANON_KEY',
                  'NUVIO_SUPABASE_FALLBACK_URL', 'TV_LOGIN_WEB_BASE_URL',
                  'DEVICE_LOGIN_WEB_BASE_URL', 'AVATAR_PUBLIC_BASE_URL',
-                 'TMDB_API_KEY', 'TRAKT_CLIENT_ID'):
+                 'TMDB_API_KEY', 'TRAKT_CLIENT_ID', 'TRAKT_CLIENT_SECRET'):
         value = official.get(name, '')
         if name.endswith('_URL') and value and not value.startswith('https://'):
             raise RuntimeError('Official public configuration must use HTTPS')

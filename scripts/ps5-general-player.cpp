@@ -39,10 +39,14 @@ void PlayerScreen::updateNuvioPresentation(uint64_t now)
         m_nuvioWaitSince = 0;
         m_nuvioWaitReports = 0;
     }
-    m_nuvioView = evo_webui_presentation_update(playback->getPositionSeconds(),
-        playback->getDurationSeconds(), now, ready || m_playbackEnded, paused,
+    double position = playback->getPositionSeconds();
+    const double duration = playback->getDurationSeconds();
+    if (m_playbackEnded && duration > 0.0 && position >= duration - 15.0)
+        position = duration;
+    m_nuvioView = evo_webui_presentation_update(position,
+        duration, now, ready || m_playbackEnded, paused,
         m_showStatsForNerds || m_nextEpisodeState != 0, m_playbackEnded);
-    evo_webui_presentation_clock(playback->getPositionSeconds(), playback->getDurationSeconds(),
+    evo_webui_presentation_clock(position, duration,
         m_nuvioClock, sizeof m_nuvioClock);
     m_nuvioRecommendation.clear();
     if (m_nuvioView.recommendation) {

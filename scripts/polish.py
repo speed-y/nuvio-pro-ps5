@@ -1991,9 +1991,21 @@ void loadRemoteStylesheetWithRetry(REMOTE_FONT_STYLESHEETS.text);''')
         '''import { PlayerController } from "./core/player/playerController.js";
 import { PlayerSettingsStore } from "./data/local/playerSettingsStore.js";
 import { skipIntroRepository } from "./data/repository/skipIntroRepository.js";
+import { TraktScrobbleService } from "./data/repository/traktScrobbleService.js";
 import { getSkipIntervalTargetSeconds } from "./core/player/skipIntervalRules.js";
 import { normalizeNextEpisodeThresholdMode, normalizeThresholdMinutesBeforeEnd,
   normalizeThresholdPercent, shouldEnterStillWatchingPrompt } from "./ui/screens/player/playerNextEpisodeRules.js";''')
+    replace(nuvio/'js/data/repository/traktScrobbleService.js',
+        '''  stop(context) {
+    clearStartTimer();
+    void sendScrobbleRequest("stop", context);
+    lastAction = null;
+  },''',
+        '''  stop(context) {
+    clearStartTimer();
+    lastAction = null;
+    return sendScrobbleRequest("stop", context);
+  },''')
     replace(app, '''  runAfterFirstHomePaint(() => {
     void StartupSyncService.requestSyncNow({
       notifyPullCompleted: ["home", "plugins"].includes(experienceRoute)
@@ -2891,17 +2903,28 @@ def patch_playback_end(app):
     # buffer. Publish completion only once video and queued audio have drained.
     media = app/'media/src/evo_playback.c'
     replace(media, 'static int s_vdec_fatal_streak = 0;',
-        'static int s_vdec_fatal_streak = 0;\nstatic volatile int s_video_drained;')
+        'static int s_vdec_fatal_streak = 0;\nstatic volatile int s_video_drained;\nstatic int s_eof_drained;')
     replace(media, '    s_vdec_fatal_streak = 0;\n}',
-        '    s_vdec_fatal_streak = 0;\n    s_video_drained = 0;\n}')
+        '    s_vdec_fatal_streak = 0;\n    s_video_drained = 0;\n    s_eof_drained = 0;\n}')
     replace(media, '    if (!video_decode_ready || player_paused) return 0;',
-        '    if (!video_decode_done) s_video_drained = 0;\n    if (!video_decode_ready || player_paused) return 0;')
+        '    if (!video_decode_done) { s_video_drained = 0; s_eof_drained = 0; }\n    if (!video_decode_ready || player_paused) return 0;')
     replace(media, '        if (recv_ret >= 1) {',
         '        if (recv_ret >= 1) {\n            s_video_drained = 0;')
+    replace(media, '            static int s_eof_drained = 0;\n            if (!video_decode_done) {',
+        '            if (!video_decode_done) {')
     replace(media, '''            return 0;
         }
 
         int64_t send_pts_us''', '''            s_video_drained = 1;
+            /* A seek targeting at or past the last video frame discards every
+             * remaining frame until EOF. Release seek_discarding once drained
+             * (keeping hold_valid so the held snapshot stays intact) so audio
+             * output unparks, evo_pb_is_finished() becomes true, and the
+             * seeking spinner clears. */
+            if (g_pp_pb.seek_discarding) {
+                g_pp_pb.seek_discarding = 0;
+                g_pp_pb.seek_begin_ms = 0;
+            }
             return 0;
         }
 
@@ -2911,7 +2934,8 @@ def patch_playback_end(app):
 int evo_pb_is_finished(void) {
     return video_decode_done && s_video_drained && !video_video_pending_pkt &&
         packet_queue_count(&video_packet_queue) == 0 &&
-        packet_queue_count(&audio_packet_queue) == 0 && audio_queue_count == 0;
+        (!audio_decode_thread_running || packet_queue_count(&audio_packet_queue) == 0) &&
+        (!audio_thread_running || audio_queue_count == 0);
 }''')
     replace(app/'media/include/evo_playback.h', 'int    evo_pb_is_eof(void);',
         'int    evo_pb_is_finished(void); /* demux EOF and drained playback */\nint    evo_pb_is_eof(void);')
@@ -2921,6 +2945,9 @@ int evo_pb_is_finished(void) {
     replace(header, 'static inline int evo_webui_next_episode(double p,',
         'static inline void evo_webui_return_to_nuvio(void) {}\nstatic inline int evo_webui_next_episode(double p,')
     player = app/'core/src/screens/PlayerScreen.cpp'
+    replace(player, '    if (ended && position >= duration - 2.0) position = duration;',
+        '    if ((ended && position >= duration - 2.0) ||\n'
+        '        (evo_pb_is_finished() && duration > 0.0 && position >= duration - 15.0)) position = duration;')
     replace(player, '''        if (!evo_webui_native_requested()) {
             playback->stopPlayback();''', '''        if (!evo_webui_native_requested()) {
             if (m_nextEpisodeState || m_playbackEnded) evo_webui_return_to_nuvio();
@@ -2929,6 +2956,8 @@ int evo_pb_is_finished(void) {
         '    const bool stalled = !evo_pb_is_finished() && readerStalled();')
     replace(player, '    const bool isBuffering = !playback->isMusicMode() &&',
         '    const bool isBuffering = !evo_pb_is_finished() && !playback->isMusicMode() &&')
+    replace(player, '        p.loading = (!playback->isMusicMode() &&',
+        '        p.loading = (!evo_pb_is_finished() && !playback->isMusicMode() &&')
     replace(player, '        if (readerStalled())\n            metaStr =',
         '        if (m_playbackEnded)\n            metaStr = "PLAYBACK ENDED";\n        else if (readerStalled())\n            metaStr =')
     # Keep recovery, buffering UI and private logs. Only connection toasts are

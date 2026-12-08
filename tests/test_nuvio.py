@@ -799,6 +799,7 @@ class UIIndexTests(unittest.TestCase):
             'AVATAR_PUBLIC_BASE_URL': 'https://example.invalid/avatars',
             'TMDB_API_KEY': 'tmdb_test_fixture',
             'TRAKT_CLIENT_ID': 'trakt_test_fixture',
+            'TRAKT_CLIENT_SECRET': 'trakt_secret_test_fixture',
             'UNRELATED_CLIENT_SECRET': 'never_copy_this_fixture'
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -1303,6 +1304,82 @@ const boot=(search='?nuvioPlaybackReturn=1')=>{
  status=200;report={positionMs:121234,durationMs:0};ctx.__nuvioSavePlaybackReturn();pending=boot();
  await pending.restorePs5PlaybackProgress();records.clear();await pending.restorePs5PlaybackProgress();
  assert.equal(records.size,0);
+})().catch(e=>{console.error(e);process.exit(1)});
+"""
+        subprocess.run(['node', '-e', script, str(APP/'ps5-resume.js'),
+                        str(APP/'ps5-playback-progress.js'), str(APP/'ps5-next.js')], check=True, timeout=10)
+
+    def test_native_progress_sends_trakt_stop_scrobble_on_return(self):
+        import subprocess
+        script = r"""
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const resume=fs.readFileSync(process.argv[1],'utf8');
+const progress=fs.readFileSync(process.argv[2],'utf8');
+const next=fs.readFileSync(process.argv[3],'utf8');
+const store=new Map([['profiles',[{id:'7'},{id:'2'}]]]);
+let active='7',traktEnabled=true,flushResult=true,scrobbleThrows=false;
+let playbackContext={itemId:'tt102938',itemType:'series',imdbId:'tt102938',videoId:'tt102938:2:5',
+ season:2,episode:5,title:'Show',episodeTitle:'Episode five'};
+let screenScrobble={contentId:'tt102938',videoId:'tt102938:2:5',contentType:'series',imdbId:'tt102938',
+ tmdbId:42,title:'Show',year:2024,seasonNumber:2,episodeNumber:5,episodeTitle:'Episode five',isLive:false};
+let report={positionMs:3060000,durationMs:3600000};
+const scrobbles=[],flushes=[];
+const boot=()=>{
+ const ctx={__NUVIO_PS5__:true,URLSearchParams,AbortController,setTimeout,clearTimeout,encodeURIComponent,
+ window:{location:{search:'?nuvioPlaybackReturn=1'}},console,
+ LocalStore:{get:(k,d)=>store.has(k)?structuredClone(store.get(k)):d,
+  set:(k,v)=>store.set(k,structuredClone(v)),remove:k=>store.delete(k)},
+ ProfileManager:{getActiveProfileId:()=>active},
+ Router:{current:'player',getCurrentScreen:()=>({
+  buildDetailRouteParamsFromPlayer:()=>({itemId:playbackContext.itemId,itemType:playbackContext.itemType}),
+  buildScrobbleContext:()=>screenScrobble
+ }),isWebOsResumeRouteRestorable:()=>false},
+ PlayerSettingsStore:{get:()=>({autoplayNextEpisode:true})},
+ PlayerController:{createProgressContext:()=>structuredClone(playbackContext),
+  flushProgress:async(pos,dur)=>{flushes.push({pos,dur});return flushResult;}},
+ TraktScrobbleService:{isEnabled:()=>traktEnabled,stop:async c=>{
+  if(scrobbleThrows)throw new Error('trakt offline');
+  scrobbles.push(c);
+ }},
+ fetch:async url=>{
+  assert.equal(new URL(url,'http://fixture.invalid').searchParams.get('session'),store.get('ps5_native_progress').session);
+  return {status:200,ok:true,json:async()=>report};
+ }};
+ vm.createContext(ctx);vm.runInContext(resume+'\n'+progress+'\n'+next,ctx);return ctx;
+};
+(async()=>{
+ // Series return sends one Trakt stop scrobble with reported timing and percentage.
+ boot().__nuvioSavePlaybackReturn();
+ await boot().restorePs5PlaybackProgress();
+ assert.equal(scrobbles.length,1);
+ assert.equal(scrobbles[0].imdbId,'tt102938');
+ assert.equal(scrobbles[0].tmdbId,42);
+ assert.equal(scrobbles[0].seasonNumber,2);
+ assert.equal(scrobbles[0].episodeNumber,5);
+ assert.equal(scrobbles[0].year,2024);
+ assert.equal(scrobbles[0].progressPercent,85);
+ assert(!store.has('ps5_native_progress'));
+ // Placeholder/rejected flush does not scrobble to Trakt.
+ scrobbles.length=0;flushResult=false;
+ boot().__nuvioSavePlaybackReturn();await boot().restorePs5PlaybackProgress();
+ assert.equal(scrobbles.length,0);flushResult=true;
+ // Live playback and unknown duration do not scrobble to Trakt.
+ screenScrobble={...screenScrobble,isLive:true};
+ boot().__nuvioSavePlaybackReturn();await boot().restorePs5PlaybackProgress();
+ assert.equal(scrobbles.length,0);
+ screenScrobble={...screenScrobble,isLive:false};report={positionMs:600000,durationMs:0};
+ boot().__nuvioSavePlaybackReturn();await boot().restorePs5PlaybackProgress();
+ assert.equal(scrobbles.length,0);
+ // Trakt network error does not block clearing pending return state.
+ report={positionMs:1800000,durationMs:3600000};scrobbleThrows=true;
+ boot().__nuvioSavePlaybackReturn();await boot().restorePs5PlaybackProgress();
+ assert(!store.has('ps5_native_progress'));
+ // Profile switch while flushProgress yields cancels Trakt scrobble.
+ scrobbleThrows=false;boot().__nuvioSavePlaybackReturn();
+ const switched=boot();
+ switched.PlayerController.flushProgress=async()=>{active='2';return true;};
+ await switched.restorePs5PlaybackProgress();
+ assert.equal(scrobbles.length,0);
 })().catch(e=>{console.error(e);process.exit(1)});
 """
         subprocess.run(['node', '-e', script, str(APP/'ps5-resume.js'),

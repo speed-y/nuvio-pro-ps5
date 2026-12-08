@@ -89,6 +89,37 @@ int evo_audio_seek_begin(void);
 void evo_audio_seek_end(void);
 void *audio_output_thread(void *arg);''')
     demux = app/'media/src/evo_demux.c'
+    replace(demux, '''    player_paused = 1;
+    controls_last_used_ms = now_ms();
+
+    pthread_mutex_lock(
+        &prospero_seek_mutex
+    );''', '''    player_paused = 1;
+    controls_last_used_ms = now_ms();
+
+    /* Arm the video seek-discard gate with the clamped target BEFORE exposing
+     * prospero_seek_pending to the demux thread so UI and demux cannot race or
+     * disagree on target_pts_us (which otherwise re-arms seek_discarding past
+     * EOF and re-pauses the presentation clock after the seek completes). */
+    if (g_pp_pb.active) {
+        pp_playback_notify_seek_begin(
+            &g_pp_pb,
+            (int64_t)(target_seconds * 1000000.0)
+        );
+    }
+
+    pthread_mutex_lock(
+        &prospero_seek_mutex
+    );''')
+    replace(demux, '''    pp_playback_notify_seek_begin(
+        &g_pp_pb,
+        (int64_t)(target_seconds * 1000000.0)
+    );''', '''    if (g_pp_pb.active) {
+        pp_playback_notify_seek_begin(
+            &g_pp_pb,
+            (int64_t)(target_seconds * 1000000.0)
+        );
+    }''')
     replace(demux, '''    /*
      * Clear EOF immediately.''', '''    /* Never flush a live decoder or reset a live output completion. */
     if ((video_thread_running && !video_decode_parked) || !evo_audio_seek_begin()) {
@@ -109,6 +140,13 @@ void *audio_output_thread(void *arg);''')
         '        audio_seek_discard_until = target_seconds;')
     replace(demux, '    prospero_seek_in_progress = 0;\n    video_decode_hold = 0;',
         '    prospero_seek_in_progress = 0;\n    evo_audio_seek_end();\n    video_decode_hold = 0;')
+    replace(demux, '''    if (read_result == AVERROR_EOF && media_duration_sec > 0.0) {''',
+        '''    if (read_result == AVERROR_EOF && play_fmt->pb->error == 0) {
+        const int64_t size = avio_size(play_fmt->pb);
+        if (size > 0 && avio_tell(play_fmt->pb) >= size)
+            return 1;
+    }
+    if (read_result == AVERROR_EOF && media_duration_sec > 0.0) {''')
     replace(app/'core/src/services/PlaybackController.cpp',
         '''    m_resumeBaseOffset = targetSeconds;
     resume_base_offset_seconds = targetSeconds;
@@ -126,17 +164,16 @@ void *audio_output_thread(void *arg);''')
     // A refused request or worker timeout must retain the measured position.
     // An accepted in-place seek resumes the engine (restore_paused=0), so keep
     // the playback FSM aligned with Playing; a refused seek while paused must
-    // leave the clock paused.
+    // leave the clock paused. prospero_request_inplace_seek arms seek_discarding
+    // with the clamped target before publishing prospero_seek_pending.
     const bool wasPaused = isPaused();
-    int64_t targetUs = static_cast<int64_t>(targetSeconds * 1000000.0);
     if (!prospero_request_inplace_seek(targetSeconds, 0)) {
         evo_boot_log("seek: request to %.1fs refused - %s", targetSeconds,
             wasPaused ? "staying paused" : "resuming");
         if (!wasPaused) pp_playback_resume(&g_pp_pb);
         return;
     }
-    if (wasPaused) m_playbackFsm.postEvent(PlaybackEvent::Play);
-    pp_playback_notify_seek_begin(&g_pp_pb, targetUs);''')
+    if (wasPaused) m_playbackFsm.postEvent(PlaybackEvent::Play);''')
     patch_worker_start(app)
     patch_track_reopen(app)
 

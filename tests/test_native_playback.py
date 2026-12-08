@@ -233,7 +233,6 @@ static void evo_boot_log(const char*, ...) {}
 static void pp_stage_bc(const char*, const char*) {}
 static int resume_calls = 0;
 static void pp_playback_resume(int*) { ++resume_calls; }
-static void pp_playback_notify_seek_begin(int*, int64_t) {}
 static void pp_playback_notify_seek_end(int*, int, int, int) {}
 enum class PlaybackEvent { Play, Pause };
 struct PlaybackFsm {
@@ -367,6 +366,176 @@ int main() {
 }
 '''
             compile_run(harness, tmp, cpp=True)
+
+    def test_seek_to_end_clears_seek_discarding_and_finishes_playback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            for relative in ('media/src/evo_audio_out.c', 'media/include/evo_audio_out.h',
+                             'media/src/evo_demux.c', 'media/src/evo_playback.c',
+                             'media/include/evo_playback.h', 'core/src/services/PlaybackController.cpp',
+                             'core/src/screens/PlayerScreen.cpp', 'core/include/evo/screens/PlayerScreen.hpp',
+                             'core/src/Application.cpp', 'core/include/evo/screens/AudioTrackPickerScreen.hpp',
+                             'include/evo_webui.h', 'src/evo_webui.c',
+                             'ui_rml/include/evo_rmlui_bridge.h', 'ui_rml/include/evo_rmlui_app.h',
+                             'ui_rml/src/evo_rmlui_bridge.cpp', 'ui_rml/src/evo_rmlui_app.cpp',
+                             'assets/rml/playback.rml', 'assets/rml/playback.rcss'):
+                path = app / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source_file(relative))
+            player_file = app / 'core/src/screens/PlayerScreen.cpp'
+            player_file.write_text(polish.fix_player_back(player_file.read_text()))
+            polish.patch_playback_start(app)
+            polish.patch_playback_progress(app)
+            polish.patch_playback_skip(app)
+            polish.patch_next_episode(app)
+            polish.patch_playback_end(app)
+            native_playback.patch_native(app)
+
+            demux = (app / 'media/src/evo_demux.c').read_text()
+            req = 'int prospero_request_inplace_seek(' + demux.split(
+                'int prospero_request_inplace_seek(', 1)[1].split('\n}', 1)[0] + '\n}'
+            is_final = 'static int demux_read_is_final(' + demux.split(
+                'static int demux_read_is_final(', 1)[1].split('\n}', 1)[0] + '\n}'
+
+            playback_c = (app / 'media/src/evo_playback.c').read_text()
+            drain_branch = playback_c.split('        if (!video_video_pending_pkt) {\n            /*\n             * End of stream:', 1)[1].split(
+                '\n        }\n\n        int64_t send_pts_us', 1)[0]
+            drain_branch = '            /*\n             * End of stream:' + drain_branch
+            finished_fn = 'int evo_pb_is_finished(void) {' + playback_c.split(
+                'int evo_pb_is_finished(void) {', 1)[1].split('\n}', 1)[0] + '\n}'
+
+            harness = r'''
+#include <assert.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stddef.h>
+#define AV_NOPTS_VALUE ((int64_t)INT64_C(0x8000000000000000))
+#define AVERROR_EOF (-541478725)
+#define DEMUX_RECOVER_TRIES 10
+typedef struct { int num, den; } AVRational;
+static double av_q2d(AVRational r) { return (double)r.num / (double)r.den; }
+typedef struct { int error; int64_t pos, size; } AVIOContext;
+typedef struct { AVRational time_base; int64_t start_time; } AVStream;
+typedef struct { AVIOContext *pb; AVStream **streams; } AVFormatContext;
+static int64_t avio_size(AVIOContext *pb) { return pb->size; }
+static int64_t avio_tell(AVIOContext *pb) { return pb->pos; }
+
+static AVIOContext s_pb = {0, 0, 1000};
+static AVStream s_vstream = {{1, 1000}, 0};
+static AVStream *s_streams[1] = { &s_vstream };
+static AVFormatContext s_fmt = { &s_pb, s_streams };
+static AVFormatContext *play_fmt = &s_fmt;
+static int video_stream_index = 0, audio_stream_index = -1;
+static double media_duration_sec = 100.0;
+static int player_paused, controls_last_used_ms;
+static pthread_mutex_t prospero_seek_mutex = PTHREAD_MUTEX_INITIALIZER;
+static volatile int prospero_seek_pending;
+static double prospero_seek_target_seconds;
+static int prospero_seek_restore_paused;
+static int pb_rebuffer_enabled = 1, demux_recover_tries = 0;
+static int64_t demux_last_vdts = AV_NOPTS_VALUE;
+static struct { int active, seek_discarding, hold_valid; int64_t seek_target_us; uint64_t seek_begin_ms; } g_pp_pb;
+static int notify_calls = 0;
+static int notify_saw_pending = 0;
+static int64_t notify_target_us = -1;
+static int now_ms(void) { return 1; }
+static void pp_playback_notify_seek_begin(void *pb, int64_t target_us) {
+    (void)pb;
+    ++notify_calls;
+    notify_saw_pending = prospero_seek_pending;
+    notify_target_us = target_us;
+    g_pp_pb.seek_discarding = 1;
+    g_pp_pb.seek_target_us = target_us;
+    g_pp_pb.seek_begin_ms = 1234;
+    g_pp_pb.hold_valid = 1;
+}
+''' + req + '\n' + is_final + r'''
+static volatile int s_video_drained;
+static int s_eof_drained;
+static int video_decode_done;
+static void *video_video_pending_pkt;
+static int video_packet_queue, audio_packet_queue;
+static volatile int audio_decode_thread_running = 1, audio_thread_running = 1;
+static volatile int audio_queue_count = 0;
+static void *g_vdec;
+static int flush_sends = 0;
+static int packet_queue_count(int *q) { return *q; }
+static void usleep(unsigned int us) { (void)us; }
+static int evo_vdec_send(void *d, const void *p, int n, int64_t pts) {
+    (void)d; (void)n; (void)pts;
+    if (!p) ++flush_sends;
+    return 0;
+}
+static int drain_step(void) {
+    if (!video_decode_done) { s_video_drained = 0; s_eof_drained = 0; }
+    for (int attempts = 0; attempts < 4; ++attempts) {
+        if (!video_video_pending_pkt) {
+''' + drain_branch + r'''
+        }
+        break;
+    }
+    return 1;
+}
+''' + finished_fn + r'''
+int main(void) {
+    // 1. Seek to duration clamps to duration - 1.0 and arms seek_discarding
+    //    with the clamped target BEFORE prospero_seek_pending is published.
+    g_pp_pb.active = 1;
+    assert(prospero_request_inplace_seek(100.0, 0) == 1);
+    assert(prospero_seek_pending == 1);
+    assert(prospero_seek_target_seconds == 99.0);
+    assert(notify_calls == 1 && notify_saw_pending == 0);
+    assert(notify_target_us == 99000000LL);
+    assert(g_pp_pb.seek_discarding == 1 && g_pp_pb.hold_valid == 1);
+
+    // Audio-only (g_pp_pb.active == 0) must not arm video seek_discarding.
+    g_pp_pb.active = 0; g_pp_pb.seek_discarding = 0;
+    prospero_seek_pending = 0;
+    assert(prospero_request_inplace_seek(50.0, 0) == 1);
+    assert(notify_calls == 1 && g_pp_pb.seek_discarding == 0);
+
+    // 2. demux_read_is_final: genuine EOF at byte end returns 1 immediately
+    //    even if last video packet is > 3s before container duration;
+    //    mid-stream drop or I/O error still retries.
+    demux_last_vdts = 92000; // 92s vs 100s duration (> 3s gap)
+    s_pb.error = 0; s_pb.size = 1000; s_pb.pos = 1000;
+    assert(demux_read_is_final(AVERROR_EOF) == 1);
+    s_pb.pos = 500;
+    assert(demux_read_is_final(AVERROR_EOF) == 0);
+    s_pb.pos = 1000; s_pb.error = -5;
+    assert(demux_read_is_final(AVERROR_EOF) == 0);
+
+    // 3. Video EOF drain clears seek_discarding (preserving hold_valid) so
+    //    audio output can drain and evo_pb_is_finished() becomes true.
+    g_pp_pb.active = 1; g_pp_pb.seek_discarding = 1; g_pp_pb.hold_valid = 1;
+    g_pp_pb.seek_begin_ms = 555;
+    video_decode_done = 1;
+    audio_queue_count = 2; // Parked behind seek_discarding.
+    assert(!evo_pb_is_finished());
+    assert(drain_step() == 0);
+    assert(flush_sends == 1);
+    assert(s_video_drained == 1);
+    assert(g_pp_pb.seek_discarding == 0 && g_pp_pb.seek_begin_ms == 0);
+    assert(g_pp_pb.hold_valid == 1);
+    // Audio output unparks and drains; now playback is finished.
+    audio_queue_count = 0;
+    assert(evo_pb_is_finished() == 1);
+
+    // 4. Seeking back resets s_eof_drained even if pending packets are present,
+    //    so a subsequent EOF flushes the decoder again.
+    video_decode_done = 0;
+    video_video_pending_pkt = (void *)1;
+    assert(drain_step() == 1);
+    assert(s_video_drained == 0 && s_eof_drained == 0);
+    video_decode_done = 1;
+    video_video_pending_pkt = NULL;
+    assert(drain_step() == 0);
+    assert(flush_sends == 2 && s_video_drained == 1);
+    return 0;
+}
+'''
+            compile_run(harness, tmp, cpp=False, extra_flags=['-pthread'])
 
 
 if __name__ == '__main__':

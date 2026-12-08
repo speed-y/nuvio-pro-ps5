@@ -42,7 +42,7 @@ port never runs a browser inside the native decoder.
 | Playback exit | Stop Nuvio playback on Circle | Return without the hidden native confirmation |
 | Playback overlays | Keep active playback screens visible | Preserve native controls and dialogs |
 | Route state | Enable the Nuvio resume methods for the PS5 flag | Keep browsing state across browser recreation |
-| Public browser configuration | Read selected login and metadata values from the pinned official TV package | Enable QR login, TMDB metadata and Trakt catalogue requests |
+| Public browser configuration | Read selected login and metadata values from the pinned official TV package | Enable QR login, TMDB metadata and Trakt login and sync |
 | Browser UI hosting | Serve `webui/` from the title over loopback | Remove the computer that served the UI |
 | Host build | Select Linux or macOS toolchains and host zlib | Build the same PS5 sources on either host |
 
@@ -182,7 +182,8 @@ Recovery does not need the playback-return URL or its route lifetime. It does no
 Successful imports clear the pending browser context. Missing or damaged checkpoints cannot supply another session's progress.
 Healthy checkpoints normally limit lost progress to approximately 30 seconds plus scheduling delay.
 Storage failures or a damaged latest slot can require an older position. Console power-loss durability and playback performance remain unverified.
-This bridge does not implement live Trakt or Simkl scrobbling.
+With an active Trakt account, return sync sends one Trakt stop scrobble from the reported position.
+This bridge does not implement live mid-playback Trakt or Simkl scrobbling.
 
 Before native handoff, Nuvio uses its existing IntroDB repository and playback identity to fetch intro, recap and credits intervals.
 Lookup respects the active profile's Skip Intro setting and has a four-second deadline.
@@ -391,7 +392,7 @@ or candidate directories on internal or USB storage. `nuvio.elf` serves that fol
 own proxy fetches the pages through it exactly as it fetched a LAN server before,
 so the hook injection, route resume and playback handoff keep working.
 
-The packaged runtime configuration includes the pinned official frontend's TMDB API key and Trakt client ID.
+The packaged runtime configuration includes the pinned official frontend's TMDB API key and Trakt OAuth client credentials.
 The build copies only selected browser configuration fields, not owner account state or unrelated client credentials.
 TMDB integration and its metadata options still follow the active profile's settings.
 

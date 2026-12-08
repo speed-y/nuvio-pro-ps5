@@ -1,16 +1,34 @@
 // The browser is absent during EVO playback. Keep the frontend's exact progress
 // context, not a guessed identity derived from the URL or display title.
 const PS5_PROGRESS_KEY = "ps5_native_progress";
+const PS5_TRAKT_SCROBBLE_TIMEOUT_MS = 4000;
 globalThis.__nuvioCapturePlayback = function () {
   if (!globalThis.__NUVIO_PS5__ || Router.current !== "player") return "";
   const context = PlayerController.createProgressContext();
   if (!context.itemId) return "";
-  const detail = Router.getCurrentScreen()?.buildDetailRouteParamsFromPlayer?.() || null;
+  const screen = Router.getCurrentScreen?.();
+  const detail = screen?.buildDetailRouteParamsFromPlayer?.() || null;
+  const rawScrobble = screen?.buildScrobbleContext?.() || null;
+  const itemType = String(context.itemType || "").toLowerCase();
+  const scrobble = (rawScrobble?.isLive || itemType === "cloud" || itemType === "channel") ? null : {
+    contentId: String(rawScrobble?.contentId || context.itemId || ""),
+    videoId: String(rawScrobble?.videoId || context.videoId || ""),
+    contentType: rawScrobble?.contentType || (["series", "tv", "show", "tvshow"].includes(itemType) ? "series" : "movie"),
+    imdbId: rawScrobble?.imdbId || context.imdbId || null,
+    tmdbId: rawScrobble?.tmdbId || context.tmdbId || null,
+    traktId: rawScrobble?.traktId || context.traktId || null,
+    title: String(rawScrobble?.title || context.title || ""),
+    year: Number(rawScrobble?.year || 0) || null,
+    seasonNumber: rawScrobble?.seasonNumber ?? context.season ?? null,
+    episodeNumber: rawScrobble?.episodeNumber ?? context.episode ?? null,
+    episodeTitle: String(rawScrobble?.episodeTitle || context.episodeTitle || "")
+  };
   const session = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
   LocalStore.set(PS5_PROGRESS_KEY, {
     session,
     profileId: String(ProfileManager.getActiveProfileId()),
     context,
+    scrobble,
     detail: detail ? { ...detail, ps5ReturnEpisodeVideoId: context.season != null ? context.videoId : null } : null,
     next: globalThis.__nuvioCaptureNextEpisode?.() || null,
     general: globalThis.__nuvioCapturePresentation?.() || null
@@ -58,9 +76,37 @@ function restorePs5PlaybackProgress() {
       if (positionMs > 0) {
         const progressContext = { ...saved.context };
         delete progressContext.progressSession;
-        await PlayerController.flushProgress(positionMs, durationMs, false, progressContext, {
+        const flushed = await PlayerController.flushProgress(positionMs, durationMs, false, progressContext, {
           allowCloudSync: false, syncRemote: true
         });
+        if (String(ProfileManager.getActiveProfileId()) !== saved.profileId) return;
+        const scrobble = saved.scrobble;
+        const hasScrobbleTarget = Boolean(
+          scrobble &&
+          (scrobble.imdbId || scrobble.tmdbId || scrobble.traktId) &&
+          (scrobble.contentType !== "series" || (scrobble.seasonNumber != null && scrobble.episodeNumber != null))
+        );
+        if (flushed !== false && durationMs > 0 && hasScrobbleTarget &&
+            typeof TraktScrobbleService !== "undefined" && TraktScrobbleService?.isEnabled?.()) {
+          const progressPercent = Math.max(0, Math.min(100, (positionMs / durationMs) * 100));
+          let scrobbleTimeout = null;
+          try {
+            await Promise.race([
+              Promise.resolve(TraktScrobbleService.stop({
+                ...scrobble,
+                positionMs: Math.trunc(positionMs),
+                durationMs: Math.trunc(durationMs),
+                progressPercent
+              })),
+              new Promise(resolve => { scrobbleTimeout = setTimeout(resolve, PS5_TRAKT_SCROBBLE_TIMEOUT_MS); })
+            ]);
+          } catch (scrobbleError) {
+            console.warn("Post-playback Trakt sync failed", scrobbleError);
+          } finally {
+            clearTimeout(scrobbleTimeout);
+          }
+          if (String(ProfileManager.getActiveProfileId()) !== saved.profileId) return;
+        }
         LocalStore.remove("homeContinueWatchingDisplaySnapshot");
         globalThis.__nuvioProgressHomeDirty = true;
         const resume = LocalStore.get("webos_last_resume_route", null);

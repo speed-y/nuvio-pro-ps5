@@ -436,7 +436,7 @@
 +
 --- a/js/app.js
 +++ b/js/app.js
-@@ -21,6 +21,16 @@
+@@ -21,6 +21,17 @@
  import { HomeScreen, NON_BACKSTACK_ROUTES, Router } from "./ui/navigation/router.js";
  import { FocusEngine } from "./ui/navigation/focusEngine.js";
  import { PlayerController } from "./core/player/playerController.js";
@@ -447,13 +447,14 @@
 +import { PostPlayRecommendationController, shouldUsePostPlayRecommendation } from "./ui/screens/player/postPlayRecommendationController.js";
 +import { PlayerSettingsStore } from "./data/local/playerSettingsStore.js";
 +import { skipIntroRepository } from "./data/repository/skipIntroRepository.js";
++import { TraktScrobbleService } from "./data/repository/traktScrobbleService.js";
 +import { getSkipIntervalTargetSeconds } from "./core/player/skipIntervalRules.js";
 +import { normalizeNextEpisodeThresholdMode, normalizeThresholdMinutesBeforeEnd,
 +  normalizeThresholdPercent, shouldEnterStillWatchingPrompt } from "./ui/screens/player/playerNextEpisodeRules.js";
  import { AuthManager } from "./core/auth/authManager.js";
  import { AuthState } from "./core/auth/authState.js";
  import { DeviceSessionRegistration } from "./core/auth/deviceSessionRegistration.js";
-@@ -122,8 +132,63 @@
+@@ -122,8 +133,63 @@
    });
  }
  
@@ -519,7 +520,7 @@
  
  const GUEST_QR_BYPASS_KEY = "skipAuthQrGate";
  const SIGNED_OUT_ALLOWED_ROUTES = new Set([
-@@ -133,6 +198,781 @@
+@@ -133,6 +199,827 @@
    "serverConnection"
  ]);
  let hasSelectedProfileThisSession = false;
@@ -1095,16 +1096,34 @@
 +// The browser is absent during EVO playback. Keep the frontend's exact progress
 +// context, not a guessed identity derived from the URL or display title.
 +const PS5_PROGRESS_KEY = "ps5_native_progress";
++const PS5_TRAKT_SCROBBLE_TIMEOUT_MS = 4000;
 +globalThis.__nuvioCapturePlayback = function () {
 +  if (!globalThis.__NUVIO_PS5__ || Router.current !== "player") return "";
 +  const context = PlayerController.createProgressContext();
 +  if (!context.itemId) return "";
-+  const detail = Router.getCurrentScreen()?.buildDetailRouteParamsFromPlayer?.() || null;
++  const screen = Router.getCurrentScreen?.();
++  const detail = screen?.buildDetailRouteParamsFromPlayer?.() || null;
++  const rawScrobble = screen?.buildScrobbleContext?.() || null;
++  const itemType = String(context.itemType || "").toLowerCase();
++  const scrobble = (rawScrobble?.isLive || itemType === "cloud" || itemType === "channel") ? null : {
++    contentId: String(rawScrobble?.contentId || context.itemId || ""),
++    videoId: String(rawScrobble?.videoId || context.videoId || ""),
++    contentType: rawScrobble?.contentType || (["series", "tv", "show", "tvshow"].includes(itemType) ? "series" : "movie"),
++    imdbId: rawScrobble?.imdbId || context.imdbId || null,
++    tmdbId: rawScrobble?.tmdbId || context.tmdbId || null,
++    traktId: rawScrobble?.traktId || context.traktId || null,
++    title: String(rawScrobble?.title || context.title || ""),
++    year: Number(rawScrobble?.year || 0) || null,
++    seasonNumber: rawScrobble?.seasonNumber ?? context.season ?? null,
++    episodeNumber: rawScrobble?.episodeNumber ?? context.episode ?? null,
++    episodeTitle: String(rawScrobble?.episodeTitle || context.episodeTitle || "")
++  };
 +  const session = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
 +  LocalStore.set(PS5_PROGRESS_KEY, {
 +    session,
 +    profileId: String(ProfileManager.getActiveProfileId()),
 +    context,
++    scrobble,
 +    detail: detail ? { ...detail, ps5ReturnEpisodeVideoId: context.season != null ? context.videoId : null } : null,
 +    next: globalThis.__nuvioCaptureNextEpisode?.() || null,
 +    general: globalThis.__nuvioCapturePresentation?.() || null
@@ -1152,9 +1171,37 @@
 +      if (positionMs > 0) {
 +        const progressContext = { ...saved.context };
 +        delete progressContext.progressSession;
-+        await PlayerController.flushProgress(positionMs, durationMs, false, progressContext, {
++        const flushed = await PlayerController.flushProgress(positionMs, durationMs, false, progressContext, {
 +          allowCloudSync: false, syncRemote: true
 +        });
++        if (String(ProfileManager.getActiveProfileId()) !== saved.profileId) return;
++        const scrobble = saved.scrobble;
++        const hasScrobbleTarget = Boolean(
++          scrobble &&
++          (scrobble.imdbId || scrobble.tmdbId || scrobble.traktId) &&
++          (scrobble.contentType !== "series" || (scrobble.seasonNumber != null && scrobble.episodeNumber != null))
++        );
++        if (flushed !== false && durationMs > 0 && hasScrobbleTarget &&
++            typeof TraktScrobbleService !== "undefined" && TraktScrobbleService?.isEnabled?.()) {
++          const progressPercent = Math.max(0, Math.min(100, (positionMs / durationMs) * 100));
++          let scrobbleTimeout = null;
++          try {
++            await Promise.race([
++              Promise.resolve(TraktScrobbleService.stop({
++                ...scrobble,
++                positionMs: Math.trunc(positionMs),
++                durationMs: Math.trunc(durationMs),
++                progressPercent
++              })),
++              new Promise(resolve => { scrobbleTimeout = setTimeout(resolve, PS5_TRAKT_SCROBBLE_TIMEOUT_MS); })
++            ]);
++          } catch (scrobbleError) {
++            console.warn("Post-playback Trakt sync failed", scrobbleError);
++          } finally {
++            clearTimeout(scrobbleTimeout);
++          }
++          if (String(ProfileManager.getActiveProfileId()) !== saved.profileId) return;
++        }
 +        LocalStore.remove("homeContinueWatchingDisplaySnapshot");
 +        globalThis.__nuvioProgressHomeDirty = true;
 +        const resume = LocalStore.get("webos_last_resume_route", null);
@@ -1301,7 +1348,7 @@
  let appShellRendered = false;
  let updateCheckStarted = false;
  
-@@ -520,6 +1360,11 @@
+@@ -520,6 +1407,11 @@
  }
  
  async function shouldShowProfileSelection() {
@@ -1313,7 +1360,7 @@
    const profiles = await ProfileManager.getProfiles();
    const activeProfileId = ProfileManager.getActiveProfileId();
    const cachedPinStates = ProfileSyncService.getCachedProfileLockStates();
-@@ -544,7 +1389,7 @@
+@@ -544,7 +1436,7 @@
    }
    const activeProfileHasPin = hasProfilePin(pinStates, activeProfileId);
  
@@ -1322,7 +1369,7 @@
      return { show: false, pinStates, liveStateKnown };
    }
  
-@@ -594,13 +1439,27 @@
+@@ -594,13 +1486,27 @@
    // The startup sync fans out to about ten remote surfaces. Home paints from
    // its local cache first and refreshes when the pull completes, so starting
    // the pull after that paint keeps the first screen responsive.
@@ -1357,7 +1404,7 @@
    const storedResumeRoute =
      restoreWebOsRoute && typeof Router.consumeWebOsResumeRoute === "function"
        ? Router.consumeWebOsResumeRoute()
-@@ -1022,8 +1881,10 @@
+@@ -1022,8 +1928,10 @@
          // Honor "remember last profile" for guests too: skip the picker and go
          // straight in with the last profile (guests have no PIN).
          if (
@@ -1720,6 +1767,18 @@
      }
  
      return merged;
+--- a/js/data/repository/traktScrobbleService.js
++++ b/js/data/repository/traktScrobbleService.js
+@@ -185,8 +185,8 @@
+ 
+   stop(context) {
+     clearStartTimer();
+-    void sendScrobbleRequest("stop", context);
+     lastAction = null;
++    return sendScrobbleRequest("stop", context);
+   },
+ 
+   cancel() {
 --- a/js/data/repository/watchProgressRepository.js
 +++ b/js/data/repository/watchProgressRepository.js
 @@ -94,6 +94,51 @@
