@@ -2756,7 +2756,174 @@
  
      const char *codec_name =
          avcodec_get_name(
-@@ -1651,73 +1640,60 @@
+@@ -1071,11 +1060,11 @@
+     }
+ 
+     ProsperoBitmapCue *cue = &slot->bitmaps[at];
+-    /* Index 0 of the composed box is left transparent; each rect brings its own
+-     * palette, so the cue keeps one merged palette: rect k's entries are
+-     * re-numbered only when two rects disagree (rare - one PDS serves a set). */
++    /* Reserve index 0 as transparent so calloc(bytes, 1) leaves gaps clear,
++     * remap every rect's own palette into cue->palette, and skip transparent
++     * pixels so overlapping rects never erase an earlier line. */
+     memset(cue->palette, 0, sizeof cue->palette);
+-    int palette_from = -1;
++    int palette_used = 1;
+ 
+     for (unsigned int i = 0; i < subtitle->num_rects; i++) {
+         const AVSubtitleRect *r = subtitle->rects[i];
+@@ -1088,33 +1077,65 @@
+             continue;
+         }
+ 
+-        const uint32_t *palette =
+-            (const uint32_t *)r->data[1];
++        const uint32_t *palette = (const uint32_t *)r->data[1];
+         const int colors = r->nb_colors > 0 && r->nb_colors <= 256 ? r->nb_colors : 256;
+-
+-        if (palette_from < 0) {
+-            /* The palette is 0xAARRGGBB; the frame wants R,G,B,A bytes. */
+-            for (int k = 0; k < colors; k++) {
+-                const uint32_t c = palette[k];
+-                cue->palette[k] =
+-                    (c & 0xff000000u) |
+-                    ((c & 0x000000ffu) << 16) |
+-                    (c & 0x0000ff00u) |
+-                    ((c >> 16) & 0xffu);
+-            }
+-            palette_from = (int)i;
++        uint8_t remap[256];
++        memset(remap, 0, sizeof remap);
++
++        for (int k = 0; k < colors; k++) {
++            const uint32_t c = palette[k];
++            const uint32_t rgba =
++                (c & 0xff000000u) |
++                ((c & 0x000000ffu) << 16) |
++                (c & 0x0000ff00u) |
++                ((c >> 16) & 0xffu);
++            if ((rgba >> 24) == 0) {
++                remap[k] = 0;
++                continue;
++            }
++            int slot_idx = -1;
++            for (int m = 1; m < palette_used; m++) {
++                if (cue->palette[m] == rgba) {
++                    slot_idx = m;
++                    break;
++                }
++            }
++            if (slot_idx < 0 && palette_used < 256) {
++                slot_idx = palette_used++;
++                cue->palette[slot_idx] = rgba;
++            }
++            if (slot_idx < 0) {
++                unsigned best_dist = ~0u;
++                slot_idx = 1;
++                for (int m = 1; m < 256; m++) {
++                    const uint32_t e = cue->palette[m];
++                    int dr = (int)(rgba & 0xffu) - (int)(e & 0xffu);
++                    int dg = (int)((rgba >> 8) & 0xffu) - (int)((e >> 8) & 0xffu);
++                    int db = (int)((rgba >> 16) & 0xffu) - (int)((e >> 16) & 0xffu);
++                    int da = (int)((rgba >> 24) & 0xffu) - (int)((e >> 24) & 0xffu);
++                    unsigned dist = (unsigned)(dr * dr + dg * dg + db * db + da * da);
++                    if (dist < best_dist) {
++                        best_dist = dist;
++                        slot_idx = m;
++                    }
++                }
++            }
++            remap[k] = (uint8_t)slot_idx;
+         }
+ 
+         for (int row = 0; row < r->h; row++) {
+             const uint8_t *src =
+                 r->data[0] + (size_t)row * (size_t)r->linesize[0];
+-
+             uint8_t *dst =
+                 index +
+                 (size_t)(r->y - min_y + row) * (size_t)w +
+                 (size_t)(r->x - min_x);
+-
+-            memcpy(dst, src, (size_t)r->w);
++            for (int col = 0; col < r->w; col++) {
++                const uint8_t mapped = remap[src[col]];
++                if (mapped != 0) {
++                    dst[col] = mapped;
++                }
++            }
+         }
+     }
+ 
+@@ -1126,6 +1147,8 @@
+     cue->h = h;
+     cue->canvas_w = canvas_w > 0 ? canvas_w : 1920;
+     cue->canvas_h = canvas_h > 0 ? canvas_h : 1080;
++    if (max_x > cue->canvas_w) cue->canvas_w = max_x;
++    if (max_y > cue->canvas_h) cue->canvas_h = max_y;
+     cue->index = index;
+     cue->serial = ++slot->bitmap_serial;
+     slot->bitmap_count++;
+@@ -1424,8 +1447,8 @@
+         &slot->ring_mutex
+     );
+ 
+-    const ProsperoEmbeddedSubtitleCue *
+-        selected = NULL;
++    const ProsperoEmbeddedSubtitleCue *active[4];
++    int active_count = 0;
+ 
+     for (
+         int offset = 0;
+@@ -1447,24 +1470,32 @@
+ 
+         if (
+             position >= cue->start_seconds &&
+-            position <= cue->end_seconds
++            position <= cue->end_seconds &&
++            cue->text[0]
+         ) {
+-            if (
+-                !selected ||
+-                cue->start_seconds >
+-                    selected->start_seconds
+-            ) {
+-                selected = cue;
+-            }
+-        }
+-    }
+-
+-    if (selected) {
+-        snprintf(
++            int dup = 0;
++            for (int k = 0; k < active_count; k++) {
++                if (strcmp(active[k]->text, cue->text) == 0) {
++                    dup = 1;
++                    break;
++                }
++            }
++            if (!dup) {
++                if (active_count < 4) {
++                    active[active_count++] = cue;
++                } else {
++                    memmove(&active[0], &active[1], 3 * sizeof(active[0]));
++                    active[3] = cue;
++                }
++            }
++        }
++    }
++
++    for (int k = 0; k < active_count; k++) {
++        prospero_subtitle_append_text(
+             output,
+             output_size,
+-            "%s",
+-            selected->text
++            active[k]->text
+         );
+     }
+ 
+@@ -1651,272 +1682,238 @@
  }
  
  
@@ -2866,6 +3033,8 @@
 -        *end_seconds >=
 -        *start_seconds
 -    );
+-}
+-
 +    const char *p = line;
 +    while (*p == ' ' || *p == '\t') p++;
 +    if (!prospero_subtitle_parse_timestamp(&p, start_seconds)) return 0;
@@ -2876,10 +3045,418 @@
 +    if (!prospero_subtitle_parse_timestamp(&p, end_seconds)) return 0;
 +    /* WebVTT cue settings may follow the end timestamp. */
 +    return *end_seconds >= *start_seconds;
++}
++
++
++static int prospero_subtitle_ascii_ieq(const char *s, const char *lit, size_t n) {
++    for (size_t i = 0; i < n; i++) {
++        unsigned char a = (unsigned char)s[i];
++        unsigned char b = (unsigned char)lit[i];
++        if (!a) return 0;
++        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
++        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
++        if (a != b) return 0;
++    }
++    return 1;
++}
++
++static int prospero_subtitle_decode_entity(const char *p, size_t *consumed, char *out) {
++    if (*p != '&') return 0;
++    if (prospero_subtitle_ascii_ieq(p, "&lt;", 4))   { *consumed = 4; *out = '<';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&gt;", 4))   { *consumed = 4; *out = '>';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&amp;", 5))  { *consumed = 5; *out = '&';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&nbsp;", 6)) { *consumed = 6; *out = ' ';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&quot;", 6)) { *consumed = 6; *out = '"';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&apos;", 6)) { *consumed = 6; *out = '\''; return 1; }
++    if (strncmp(p, "&#39;", 5) == 0)                 { *consumed = 5; *out = '\''; return 1; }
++    if (strncmp(p, "&#60;", 5) == 0)                 { *consumed = 5; *out = '<';  return 1; }
++    if (strncmp(p, "&#62;", 5) == 0)                 { *consumed = 5; *out = '>';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&#x3c;", 6)) { *consumed = 6; *out = '<';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&#x3e;", 6)) { *consumed = 6; *out = '>';  return 1; }
++    return 0;
++}
++
++static int prospero_subtitle_is_angle_tag(const char *p, size_t *end_offset, int *is_br) {
++    *is_br = 0;
++    if (p[0] != '<') return 0;
++    unsigned char c1 = (unsigned char)p[1];
++    int kind = 0; /* 1 = HTML/VTT tag, 2 = VTT timestamp tag */
++    if ((c1 >= 'A' && c1 <= 'Z') || (c1 >= 'a' && c1 <= 'z') || c1 == '!') {
++        kind = 1;
++    } else if (c1 == '/') {
++        unsigned char c2 = (unsigned char)p[2];
++        if ((c2 >= 'A' && c2 <= 'Z') || (c2 >= 'a' && c2 <= 'z')) kind = 1;
++    } else if (c1 >= '0' && c1 <= '9') {
++        kind = 2;
++    }
++    if (!kind) return 0;
++    for (size_t k = 1; p[k] && p[k] != '\n' && p[k] != '\r' && p[k] != '<'; k++) {
++        if (p[k] == '>') {
++            if (kind == 2) {
++                int has_colon = 0;
++                for (size_t j = 1; j < k; j++) {
++                    unsigned char ch = (unsigned char)p[j];
++                    if (ch == ':') has_colon = 1;
++                    else if (!((ch >= '0' && ch <= '9') || ch == '.')) return 0;
++                }
++                if (!has_colon) return 0;
++            }
++            if (kind == 1 && k >= 3 && prospero_subtitle_ascii_ieq(p + 1, "br", 2)) {
++                unsigned char next = (unsigned char)p[3];
++                if (next == '>' || next == '/' || next == ' ' || next == '\t')
++                    *is_br = 1;
++            }
++            *end_offset = k;
++            return 1;
++        }
++    }
++    return 0;
++}
+ 
+ static void prospero_subtitle_clean_line(
+     const char *input,
+     char *output,
+     size_t output_size
+ ) {
+-    if (
+-        !input ||
+-        !output ||
+-        output_size == 0
+-    ) {
++    if (!input || !output || output_size == 0) {
+         return;
+     }
+ 
++    /* Decode HTML entities first so escaped tags (&lt;i&gt;...&lt;/i&gt;)
++     * are stripped alongside raw tags instead of showing literally on screen. */
++    char decoded[1536];
++    size_t dlen = 0;
++    for (size_t i = 0; input[i] && dlen + 1 < sizeof(decoded); i++) {
++        size_t consumed = 0;
++        char ch = 0;
++        if (prospero_subtitle_decode_entity(input + i, &consumed, &ch)) {
++            decoded[dlen++] = ch;
++            i += consumed - 1;
++            continue;
++        }
++        decoded[dlen++] = input[i];
++    }
++    decoded[dlen] = 0;
++
+     size_t write_index = 0;
+-    int inside_angle_tag = 0;
+-    int inside_brace_tag = 0;
+-
+-    for (
+-        size_t index = 0;
+-        input[index] &&
+-        write_index + 1 < output_size;
+-        index++
+-    ) {
+-        unsigned char value =
+-            (unsigned char)input[index];
++
++    for (size_t index = 0; decoded[index] && write_index + 1 < output_size; index++) {
++        unsigned char value = (unsigned char)decoded[index];
++
++        if (value == '\r') {
++            continue;
++        }
+ 
+         if (value == '<') {
+-            inside_angle_tag = 1;
+-            continue;
+-        }
+-
+-        if (
+-            inside_angle_tag &&
+-            value == '>'
+-        ) {
+-            inside_angle_tag = 0;
+-            continue;
++            size_t tag_end = 0;
++            int is_br = 0;
++            if (prospero_subtitle_is_angle_tag(decoded + index, &tag_end, &is_br)) {
++                if (is_br) output[write_index++] = '\n';
++                index += tag_end;
++                continue;
++            }
+         }
+ 
+         if (value == '{') {
+-            inside_brace_tag = 1;
+-            continue;
+-        }
+-
+-        if (
+-            inside_brace_tag &&
+-            value == '}'
+-        ) {
+-            inside_brace_tag = 0;
+-            continue;
+-        }
+-
+-        if (
+-            inside_angle_tag ||
+-            inside_brace_tag
+-        ) {
+-            continue;
+-        }
+-
+-        if (
+-            value == '\\' &&
+-            (
+-                input[index + 1] == 'N' ||
+-                input[index + 1] == 'n'
+-            )
+-        ) {
+-            output[write_index++] = '\n';
+-            index++;
+-            continue;
+-        }
+-
+-        if (
+-            strncmp(
+-                input + index,
+-                "&amp;",
+-                5
+-            ) == 0
+-        ) {
+-            output[write_index++] = '&';
+-            index += 4;
+-            continue;
+-        }
+-
+-        if (
+-            strncmp(
+-                input + index,
+-                "&lt;",
+-                4
+-            ) == 0
+-        ) {
+-            output[write_index++] = '<';
+-            index += 3;
+-            continue;
+-        }
+-
+-        if (
+-            strncmp(
+-                input + index,
+-                "&gt;",
+-                4
+-            ) == 0
+-        ) {
+-            output[write_index++] = '>';
+-            index += 3;
+-            continue;
+-        }
+-
+-        if (
+-            strncmp(
+-                input + index,
+-                "&nbsp;",
+-                6
+-            ) == 0
+-        ) {
+-            output[write_index++] = ' ';
+-            index += 5;
+-            continue;
+-        }
+-
+-        /*
+-         * Normalize common UTF-8 punctuation to characters supported
+-         * by the current UI font.
+-         */
+-        if (
+-            value == 0xE2 &&
+-            (unsigned char)input[index + 1] == 0x80
+-        ) {
+-            unsigned char third =
+-                (unsigned char)input[index + 2];
+-
+-            if (
+-                third == 0x98 ||
+-                third == 0x99
+-            ) {
++            size_t close = 0;
++            for (size_t k = index + 1; decoded[k] && decoded[k] != '\n' && decoded[k] != '\r'; k++) {
++                if (decoded[k] == '}') {
++                    close = k;
++                    break;
++                }
++            }
++            if (close) {
++                index = close;
++                continue;
++            }
++        }
++
++        if (value == '\\') {
++            if (decoded[index + 1] == 'N' || decoded[index + 1] == 'n') {
++                output[write_index++] = '\n';
++                index++;
++                continue;
++            }
++            if (decoded[index + 1] == 'h') {
++                output[write_index++] = ' ';
++                index++;
++                continue;
++            }
++        }
++
++        if (value == 0xE2 && (unsigned char)decoded[index + 1] == 0x80) {
++            unsigned char third = (unsigned char)decoded[index + 2];
++            if (third == 0x98 || third == 0x99) {
+                 output[write_index++] = '\'';
+                 index += 2;
+                 continue;
+             }
+-
+-            if (
+-                third == 0x9C ||
+-                third == 0x9D
+-            ) {
++            if (third == 0x9C || third == 0x9D) {
+                 output[write_index++] = '"';
+                 index += 2;
+                 continue;
+             }
+-
+-            if (
+-                third == 0x93 ||
+-                third == 0x94
+-            ) {
++            if (third == 0x93 || third == 0x94) {
+                 output[write_index++] = '-';
+                 index += 2;
+                 continue;
+             }
+-
+             if (third == 0xA6) {
+-                if (
+-                    write_index + 3 <
+-                    output_size
+-                ) {
++                if (write_index + 3 < output_size) {
+                     output[write_index++] = '.';
+                     output[write_index++] = '.';
+                     output[write_index++] = '.';
+                 }
+-
+                 index += 2;
+                 continue;
+             }
+         }
+ 
+-        if (
+-            value == 0xC2 &&
+-            (unsigned char)input[index + 1] == 0xA0
+-        ) {
++        if (value == 0xC2 && (unsigned char)decoded[index + 1] == 0xA0) {
+             output[write_index++] = ' ';
+             index++;
+             continue;
+         }
+ 
+-        /*
+-         * #81: pass UTF-8 through untouched. The old code folded every byte
+-         * >= 128 to '?' because the bitmap caption font was ASCII-only; the
+-         * RmlUi caption overlay renders real Unicode (Noto / DejaVu fallback
+-         * faces). Continuation bytes fall through to the copy below, so the
+-         * whole sequence is preserved. The curly-quote / dash / ellipsis
+-         * normalisation above still runs (harmless, and keeps lines compact).
+-         */
+-
+         if (value == '\t') {
+             value = ' ';
+         }
+ 
+-        output[write_index++] =
+-            (char)value;
++        output[write_index++] = (char)value;
+     }
+ 
+     output[write_index] = 0;
+@@ -2355,33 +2352,53 @@
+ prospero_subtitle_active_cue(
+     double position
+ ) {
+-    int low = 0;
+-    int high =
+-        prospero_subtitle_count - 1;
+-
+-    while (low <= high) {
+-        int middle =
+-            low + (high - low) / 2;
+-
+-        const ProsperoSubtitleCue *cue =
+-            &prospero_subtitle_cues[middle];
+-
++    static ProsperoSubtitleCue combined;
++    const ProsperoSubtitleCue *active[4];
++    int active_count = 0;
++
++    for (int i = 0; i < prospero_subtitle_count; i++) {
++        const ProsperoSubtitleCue *cue = &prospero_subtitle_cues[i];
+         if (
+-            position <
+-            cue->start_seconds
++            position >= cue->start_seconds &&
++            position <= cue->end_seconds &&
++            cue->text[0]
+         ) {
+-            high = middle - 1;
+-        } else if (
+-            position >
+-            cue->end_seconds
+-        ) {
+-            low = middle + 1;
+-        } else {
+-            return cue;
+-        }
+-    }
+-
+-    return NULL;
++            int dup = 0;
++            for (int k = 0; k < active_count; k++) {
++                if (strcmp(active[k]->text, cue->text) == 0) {
++                    dup = 1;
++                    break;
++                }
++            }
++            if (!dup) {
++                if (active_count < 4) {
++                    active[active_count++] = cue;
++                } else {
++                    memmove(&active[0], &active[1], 3 * sizeof(active[0]));
++                    active[3] = cue;
++                }
++            }
++        }
++    }
++
++    if (active_count == 0) {
++        return NULL;
++    }
++    if (active_count == 1) {
++        return active[0];
++    }
++
++    combined.start_seconds = active[0]->start_seconds;
++    combined.end_seconds = active[0]->end_seconds;
++    combined.text[0] = 0;
++    for (int k = 0; k < active_count; k++) {
++        if (active[k]->start_seconds < combined.start_seconds)
++            combined.start_seconds = active[k]->start_seconds;
++        if (active[k]->end_seconds > combined.end_seconds)
++            combined.end_seconds = active[k]->end_seconds;
++        prospero_subtitle_append_text(combined.text, sizeof(combined.text), active[k]->text);
++    }
++    return &combined;
  }
  
- 
-@@ -2929,9 +2905,10 @@
+ /* PROSPERO_SRT_MODULE_END */
+@@ -2929,9 +2946,10 @@
  
  /*
   * Make `track` the primary: -1 for the external SRT, or an embedded stream
@@ -2893,7 +3470,7 @@
   * index, which left the old track's decoder and cues behind - harmless for two
   * SubRip tracks, wrong the moment a file mixes ASS and SubRip.) The same
   * source cannot be both tracks, so a secondary that held it is dropped.
-@@ -2948,6 +2925,7 @@
+@@ -2948,6 +2966,7 @@
  
          prospero_subtitle_use_external = 1;
          prospero_subtitle_enabled = 1;
@@ -2901,7 +3478,7 @@
  
          return 1;
      }
-@@ -2971,23 +2949,30 @@
+@@ -2971,23 +2990,30 @@
          return 0;
      }
  
@@ -2943,7 +3520,7 @@
  }
  
  /* PROSPERO_SECONDARY_SUBTITLE_END */
-@@ -3111,3 +3096,21 @@
+@@ -3111,3 +3137,21 @@
  }
  
  /* PROSPERO_SUBTITLE_AUTOSYNC_END */
