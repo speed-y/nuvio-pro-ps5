@@ -202,7 +202,7 @@ globalThis.__nuvioPreparePresentation = async function () {
   if (settings.parentalGuideEnabled !== false && identity.imdbId) {
     tasks.push((async () => {
       const series = ["series", "tv", "show", "tvshow"].includes(identity.itemType);
-      const response = series && identity.season && identity.episode
+      const response = series && identity.season != null && identity.episode != null
         ? await parentalGuideRepository.getTvGuide(identity.imdbId, identity.season, identity.episode)
         : await parentalGuideRepository.getMovieGuide(identity.imdbId);
       if (active()) prepared.dto.parental = ps5GeneralText(buildLocalizedParentalWarnings(response?.parentalGuide || {})

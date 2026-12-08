@@ -48,6 +48,12 @@ function createEnv() {
   function installGlobals(timers, perfConstrained = false) {
     globalThis.__testLocalData = localData;
     globalThis.__testSessionData = sessionData;
+    globalThis.localStorage = {
+      getItem: (k) => (localData.has(k) ? localData.get(k) : null),
+      setItem: (k, v) => { localData.set(k, String(v)); },
+      removeItem: (k) => { localData.delete(k); },
+      clear: () => { localData.clear(); }
+    };
     globalThis.__nuvioFlushStorage = () => {
       cloud.flushCount += 1;
       cloud.timeline.push({ type: "flushStorage" });
@@ -476,10 +482,14 @@ def _stage_frontend_tree(root_dir, apply_patch):
 
     # Replace only external IO, network, auth and UI context boundaries.
     (nv / "js/core/storage/localStore.js").write_text(
+        "let rev = 0; const revs = new Map();\n"
         "export const LocalStore = {\n"
+        "  revision(k) { return revs.get(k) || 0; },\n"
         "  get(k, d = null) { return globalThis.__testLocalData.has(k) ? JSON.parse(globalThis.__testLocalData.get(k)) : d; },\n"
-        "  set(k, v) { globalThis.__testLocalData.set(k, JSON.stringify(v)); },\n"
-        "  remove(k) { globalThis.__testLocalData.delete(k); }\n"
+        "  set(k, v) { this.setRaw(k, JSON.stringify(v)); },\n"
+        "  setRaw(k, raw) { globalThis.__testLocalData.set(k, raw); revs.set(k, ++rev); },\n"
+        "  remove(k) { globalThis.__testLocalData.delete(k); revs.set(k, ++rev); },\n"
+        "  clear() { globalThis.__testLocalData.clear(); revs.clear(); rev++; }\n"
         "};\n"
     )
     (nv / "js/core/storage/sessionStore.js").write_text(

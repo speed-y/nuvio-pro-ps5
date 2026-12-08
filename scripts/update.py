@@ -79,7 +79,7 @@ def changes_are_reviewed(changed):
     (webui/). EVO v0.12.0 ships changed rml screens plus the UI kit's sound
     and font assets, so assets/rml/ and assets/hui/ move with the title as
     well. Everything else stays restricted to the fixed native set."""
-    allowed={'eboot.bin','sce_sys/icon0.png','sce_sys/pic0.png','sce_sys/pic1.png',
+    allowed={'eboot.bin','self-updater.elf','sce_sys/icon0.png','sce_sys/pic0.png','sce_sys/pic1.png',
              'sce_sys/pic0.dds','sce_sys/pic1.dds','sce_sys/snd0.at9','sce_sys/param.json',
              'assets/rml/nuvio.rml','assets/icons/nuvio-wordmark.png'}
     prefixes=('webui/','assets/rml/','assets/hui/')

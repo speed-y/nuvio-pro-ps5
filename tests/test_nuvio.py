@@ -317,18 +317,29 @@ static void respond(int fd, const char *status, const char *type, const char *bo
     last_body[n] = 0;
 }
 static void tlog(const char *fmt, ...) { (void)fmt; }
+static int g_remote_glyphs = 0;
+int nuvio_remote_menu_seen(void) { return 0; }
+int nuvio_remote_glyphs(void) { return g_remote_glyphs; }
 static void evo_webui_controller(int options, int menu, int direction, int shortcut);
 ''' + emitted.split('static char s_hook_profile[16];', 1)[1] + r'''
 int main(void) {
     evo_webui_controller(0, 0, 2, 5);
     serve_evo(0, "/evo/controller");
     assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":1,\"shortcut\":5"));
+    assert(strstr(last_body, "\"remote\":0"));
+    g_remote_glyphs = 1;
+    evo_webui_controller(0, 0, 0, 8);
+    serve_evo(0, "/evo/controller");
+    assert(strstr(last_body, "\"keyboard\":2,\"shortcut\":8,\"remote\":1"));
     evo_webui_controller(0, 0, 0, 6);
     serve_evo(0, "/evo/controller");
-    assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":2,\"shortcut\":6"));
-    evo_webui_controller(0, 0, 9, 7);
+    assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":3,\"shortcut\":6"));
+    evo_webui_controller(0, 0, 0, 7);
     serve_evo(0, "/evo/controller");
-    assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":2,\"shortcut\":6"));
+    assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":4,\"shortcut\":7"));
+    evo_webui_controller(0, 0, 9, 9);
+    serve_evo(0, "/evo/controller");
+    assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":4,\"shortcut\":7"));
     return 0;
 }
 '''
@@ -354,7 +365,8 @@ int main(void) {
         script = r"""
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 let request,timer,modal=false,hasFocus=false,currentRoute='detail',nowMs=1000,nowSpy;
-const events=[],keys=[],clicks=[],windowListeners={};
+const events=[],keys=[],clicks=[],devices=[],dialogs=[],windowListeners={},docListeners={};
+let holdActionHandled=false;
 function makeControl(attrs={}){
   const classes=new Set(attrs.classes||[]);
   return {isConnected:true,disabled:false,dataset:attrs.dataset||{},
@@ -384,16 +396,23 @@ const screenContainer={isConnected:true,disabled:false,scrollTop:0,
   querySelectorAll(s){return s.includes('series-season-btn')?[s1,s2]:[];}};
 const document={hidden:false,activeElement:null,
   body:{classList:{contains:()=>modal},dispatchEvent:e=>keys.push(['body',e.type,e.key,e.keyCode])},
-  addEventListener(){},querySelector:()=>null,querySelectorAll:()=>[]};
+  addEventListener:(n,fn)=>{docListeners[n]=fn;},querySelector:()=>null,querySelectorAll:()=>[]};
 const RealDate=Date;
 class FakeDate extends RealDate{static now(){return nowMs;}}
-const context={__NUVIO_PS5__:true,Date:FakeDate,document,
+let currentDevice='controller';
+const context={__NUVIO_PS5__:true,Date:FakeDate,performance:{now:()=>nowMs},document,
   Event:class{constructor(type){this.type=type;}},
   CustomEvent:class{constructor(type,init){this.type=type;this.detail=init.detail;}},
   KeyboardEvent:class{constructor(type,init){Object.assign(this,init);this.type=type;this.keyCode=0;this.which=0;}},
-  Router:{getCurrent:()=>currentRoute,getCurrentScreen:()=>({container:screenContainer})},
+  NuvioDialog:class{constructor(opts){this.opts=opts;}mount(){dialogs.push([this.opts.title,this.opts.subtitle]);return this;}destroy(){}},
+  Router:{getCurrent:()=>currentRoute,getCurrentScreen:()=>({container:screenContainer,
+    isHomeHoldTarget:()=>holdActionHandled,
+    openHoldMenuForNode:()=>clicks.push('itemActions')})},
   initPs5SearchKeyboard(){},requestPs5SearchKeyboard(){},
-  window:{__evoHook:true,addEventListener:(n,fn)=>{windowListeners[n]=fn;},
+  inputDevice:()=>currentDevice,noteRemoteMenu(){},
+  window:{__evoHook:true,
+          __nuvioNoteInput:(d)=>{currentDevice=d;devices.push(d);},
+          addEventListener:(n,fn)=>{windowListeners[n]=fn;},
           dispatchEvent:e=>events.push(e.detail?e.type+':'+e.detail:e.type)},
   setTimeout:fn=>{timer=fn;},XMLHttpRequest:class{constructor(){request=this;}open(){}send(){}}};
 vm.createContext(context);
@@ -430,6 +449,48 @@ windowListeners.keydown({key:'F6',keyCode:117,preventDefault(){},stopImmediatePr
 assert.equal(clicks.at(-1),'season2');
 windowListeners.keydown({key:'F6',keyCode:117,preventDefault(){},stopImmediatePropagation(){}});
 assert.equal(clicks.length,5);
+// Native /evo/controller remote flag switches web UI device on edges without clobbering browser detection.
+devices.length=0;
+nowMs+=250;poll({options:2,menu:2,navigation:3,keyboard:7,shortcut:6,remote:1});
+assert.equal(devices.at(-1),'remote');
+nowMs+=250;poll({options:2,menu:2,navigation:3,keyboard:7,shortcut:6,remote:0});
+assert.equal(devices.at(-1),'controller');
+currentDevice='remote';devices.length=0;
+nowMs+=250;poll({options:2,menu:2,navigation:3,keyboard:7,shortcut:6,remote:0});
+assert.equal(devices.length,0);
+// Shortcut 7 (Square / Display) refreshes streams once even when browser F2 arrives alongside native poll.
+currentRoute='stream';nowMs+=250;poll({options:2,menu:2,navigation:3,keyboard:8,shortcut:7,remote:1});
+assert.equal(clicks.at(-1),'refreshStreams');
+const clicksBeforeDup=clicks.length;
+windowListeners.keydown({key:'F2',keyCode:113,preventDefault(){},stopImmediatePropagation(){}});
+assert.equal(clicks.length,clicksBeforeDup);
+// Shortcut 8 (Hold OK) opens item actions, suppresses only the single release click, and falls back to controller menu.
+currentRoute='home';holdActionHandled=true;nowMs+=250;poll({options:2,menu:2,navigation:3,keyboard:9,shortcut:8,remote:1});
+assert.equal(clicks.at(-1),'itemActions');
+let stopped=false;
+context.window.__nuvioPs5Activate({isTrusted:true,button:0,preventDefault(){stopped=true;},stopImmediatePropagation(){}});
+assert.equal(stopped,true);
+// Subsequent click immediately after the suppressed release click is NOT swallowed.
+let secondStopped=false;
+keys.length=0;
+context.window.__nuvioPs5Activate({isTrusted:true,button:0,preventDefault(){secondStopped=true;},stopImmediatePropagation(){}});
+assert.equal(secondStopped,true); // Redirects to focused node Enter rather than dropping.
+assert.ok(keys.some(k=>k[2]==='Enter'));
+(async()=>{
+  await new Promise(r=>setImmediate(r));
+  holdActionHandled=false;dialogs.length=0;nowMs+=1000;
+  poll({options:2,menu:2,navigation:3,keyboard:10,shortcut:8,remote:1});
+  await new Promise(r=>setImmediate(r));
+  assert.equal(dialogs.at(-1)[0],'Controller menu');
+  assert.ok(dialogs.at(-1)[1].includes('Hold OK'));
+  // WebTV ChannelUp/ChannelDown switches seasons when delivered via browser keydown.
+  currentRoute='detail';nowMs+=250;
+  windowListeners.keydown({key:'ChannelDown',keyCode:428,preventDefault(){},stopImmediatePropagation(){}});
+  assert.equal(clicks.at(-1),'season1');
+  nowMs+=250;
+  windowListeners.keydown({key:'ChannelUp',keyCode:427,preventDefault(){},stopImmediatePropagation(){}});
+  assert.equal(clicks.at(-1),'season2');
+})().catch(e=>{console.error(e);process.exit(1);});
 """
         subprocess.run([node, '-e', script, str(APP/'ps5-navigation.js')], check=True, timeout=10)
 
@@ -719,14 +780,14 @@ vm.runInContext(fs.readFileSync(process.argv[1],'utf8')+fs.readFileSync(process.
 for(const total of [50,100,101,130]) {
  const b=Array.from({length:total-10},(_,i)=>({id:'B-'+i,addonName:'B'}));
  const a=Array.from({length:10},(_,i)=>({id:'A-'+i,addonName:'A'}));
- const s={streams:b,renderedStreamListStreams:b,addonFilter:'all',params:{},
+ const s={streams:b,renderedStreamListStreams:b,renderedStreamFocusStreams:b,addonFilter:'all',params:{},
   focusState:{zone:'card',row:8,action:'native'},streamVirtualized:b.length>100,
   streamVirtualModel:{keys:b.map(x=>x.id)},getStreamVirtualKeys:xs=>xs.map(x=>x.id),
   getFilteredStreams(filter=this.addonFilter){return filter==='all'?this.streams:this.streams.filter(x=>x.addonName===filter);},
   shouldUseStreamVirtualization:xs=>xs.length>100};
  s.streams=[...a,...b];ctx.renderSelection.call(s);
  assert.equal(s.getFilteredStreams()[s.focusState.row].id,'B-8');
- s.renderedStreamListStreams=s.streams;s.streamVirtualized=total>100;
+ s.renderedStreamListStreams=s.streams;s.renderedStreamFocusStreams=s.streams;s.streamVirtualized=total>100;
  s.streamVirtualModel={keys:s.streams.map(x=>x.id)};
  // Navigation uses row, not index. Completion must retain the current row.
  s.focusState={zone:'card',row:18,action:'native'};s.params.preferredStreamId='A-2';
@@ -798,6 +859,7 @@ class UIIndexTests(unittest.TestCase):
             'AVATAR_PUBLIC_BASE_URL': 'https://example.invalid/avatars',
             'TMDB_API_KEY': 'tmdb_test_fixture',
             'TRAKT_CLIENT_ID': 'trakt_test_fixture',
+            'TRAKT_CLIENT_SECRET': 'trakt_secret_test_fixture',
             'UNRELATED_CLIENT_SECRET': 'never_copy_this_fixture'
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -1154,22 +1216,26 @@ assert.equal(ctx.__nuvioPlaybackStartSeconds(),0);
 ctx.Router.current='player';ctx.__NUVIO_PS5__=false;
 assert.equal(ctx.__nuvioPlaybackStartSeconds(),0);
 // Native playback waits for the session-scoped presentation POST, and never
-// launches after either stale preparation or a failed POST.
-for(const outcome of ['ok','post-failed','stale']) {
+// launches after either stale preparation or a failed POST. Failure/stale also
+// resets sent so a subsequent stream launch is not locked out for 30 seconds.
+for(const outcome of ['ok','post-failed','stale','play-failed']) {
  const events=[];let release;
- const context={NUVIO:true,done:0,good:'http://fixture.invalid/',
+ const context={NUVIO:true,done:0,sent:1,good:'http://fixture.invalid/',
   location:{href:'http://fixture.invalid/'},abs:'https://fixture.invalid/video',URL,encodeURIComponent,
   window:{__nuvioPreparePresentation:async()=>outcome==='stale'?null:true,
    __nuvioSavePlaybackReturn:()=>{events.push('save');return 'session-42';},
    __nuvioSendPresentation:session=>{assert.equal(session,'session-42');events.push('post');
     return new Promise(resolve=>release=resolve);}},
-  saveNow:()=>events.push('storage'),fetch:()=>events.push('play')};
+  saveNow:()=>events.push('storage'),
+  fetch:()=>{events.push('play');return outcome==='play-failed'?Promise.resolve({ok:false}):undefined;}};
  vm.createContext(context);vm.runInContext(process.argv[1],context);context.go('Title');
  await new Promise(setImmediate);
- if(outcome==='stale') {assert.deepEqual(events,[]);continue;}
+ if(outcome==='stale') {assert.deepEqual(events,[]);assert.equal(context.sent,0);assert.equal(context.done,0);continue;}
  assert.deepEqual(events,['save','storage','post']);
- release(outcome==='ok');await new Promise(setImmediate);
- assert.deepEqual(events,outcome==='ok'?['save','storage','post','play']:['save','storage','post']);
+ release(outcome==='ok'||outcome==='play-failed');await new Promise(setImmediate);
+ assert.deepEqual(events,outcome==='post-failed'?['save','storage','post']:['save','storage','post','play']);
+ assert.equal(context.sent,outcome==='ok'?1:0);
+ assert.equal(context.done,outcome==='ok'?1:0);
 }
 })().catch(e=>{console.error(e);process.exit(1)});
 """
@@ -1303,6 +1369,82 @@ const boot=(search='?nuvioPlaybackReturn=1')=>{
         subprocess.run(['node', '-e', script, str(APP/'ps5-resume.js'),
                         str(APP/'ps5-playback-progress.js'), str(APP/'ps5-next.js')], check=True, timeout=10)
 
+    def test_native_progress_sends_trakt_stop_scrobble_on_return(self):
+        import subprocess
+        script = r"""
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const resume=fs.readFileSync(process.argv[1],'utf8');
+const progress=fs.readFileSync(process.argv[2],'utf8');
+const next=fs.readFileSync(process.argv[3],'utf8');
+const store=new Map([['profiles',[{id:'7'},{id:'2'}]]]);
+let active='7',traktEnabled=true,flushResult=true,scrobbleThrows=false;
+let playbackContext={itemId:'tt102938',itemType:'series',imdbId:'tt102938',videoId:'tt102938:2:5',
+ season:2,episode:5,title:'Show',episodeTitle:'Episode five'};
+let screenScrobble={contentId:'tt102938',videoId:'tt102938:2:5',contentType:'series',imdbId:'tt102938',
+ tmdbId:42,title:'Show',year:2024,seasonNumber:2,episodeNumber:5,episodeTitle:'Episode five',isLive:false};
+let report={positionMs:3060000,durationMs:3600000};
+const scrobbles=[],flushes=[];
+const boot=()=>{
+ const ctx={__NUVIO_PS5__:true,URLSearchParams,AbortController,setTimeout,clearTimeout,encodeURIComponent,
+ window:{location:{search:'?nuvioPlaybackReturn=1'}},console,
+ LocalStore:{get:(k,d)=>store.has(k)?structuredClone(store.get(k)):d,
+  set:(k,v)=>store.set(k,structuredClone(v)),remove:k=>store.delete(k)},
+ ProfileManager:{getActiveProfileId:()=>active},
+ Router:{current:'player',getCurrentScreen:()=>({
+  buildDetailRouteParamsFromPlayer:()=>({itemId:playbackContext.itemId,itemType:playbackContext.itemType}),
+  buildScrobbleContext:()=>screenScrobble
+ }),isWebOsResumeRouteRestorable:()=>false},
+ PlayerSettingsStore:{get:()=>({autoplayNextEpisode:true})},
+ PlayerController:{createProgressContext:()=>structuredClone(playbackContext),
+  flushProgress:async(pos,dur)=>{flushes.push({pos,dur});return flushResult;}},
+ TraktScrobbleService:{isEnabled:()=>traktEnabled,stop:async c=>{
+  if(scrobbleThrows)throw new Error('trakt offline');
+  scrobbles.push(c);
+ }},
+ fetch:async url=>{
+  assert.equal(new URL(url,'http://fixture.invalid').searchParams.get('session'),store.get('ps5_native_progress').session);
+  return {status:200,ok:true,json:async()=>report};
+ }};
+ vm.createContext(ctx);vm.runInContext(resume+'\n'+progress+'\n'+next,ctx);return ctx;
+};
+(async()=>{
+ // Series return sends one Trakt stop scrobble with reported timing and percentage.
+ boot().__nuvioSavePlaybackReturn();
+ await boot().restorePs5PlaybackProgress();
+ assert.equal(scrobbles.length,1);
+ assert.equal(scrobbles[0].imdbId,'tt102938');
+ assert.equal(scrobbles[0].tmdbId,42);
+ assert.equal(scrobbles[0].seasonNumber,2);
+ assert.equal(scrobbles[0].episodeNumber,5);
+ assert.equal(scrobbles[0].year,2024);
+ assert.equal(scrobbles[0].progressPercent,85);
+ assert(!store.has('ps5_native_progress'));
+ // Placeholder/rejected flush does not scrobble to Trakt.
+ scrobbles.length=0;flushResult=false;
+ boot().__nuvioSavePlaybackReturn();await boot().restorePs5PlaybackProgress();
+ assert.equal(scrobbles.length,0);flushResult=true;
+ // Live playback and unknown duration do not scrobble to Trakt.
+ screenScrobble={...screenScrobble,isLive:true};
+ boot().__nuvioSavePlaybackReturn();await boot().restorePs5PlaybackProgress();
+ assert.equal(scrobbles.length,0);
+ screenScrobble={...screenScrobble,isLive:false};report={positionMs:600000,durationMs:0};
+ boot().__nuvioSavePlaybackReturn();await boot().restorePs5PlaybackProgress();
+ assert.equal(scrobbles.length,0);
+ // Trakt network error does not block clearing pending return state.
+ report={positionMs:1800000,durationMs:3600000};scrobbleThrows=true;
+ boot().__nuvioSavePlaybackReturn();await boot().restorePs5PlaybackProgress();
+ assert(!store.has('ps5_native_progress'));
+ // Profile switch while flushProgress yields cancels Trakt scrobble.
+ scrobbleThrows=false;boot().__nuvioSavePlaybackReturn();
+ const switched=boot();
+ switched.PlayerController.flushProgress=async()=>{active='2';return true;};
+ await switched.restorePs5PlaybackProgress();
+ assert.equal(scrobbles.length,0);
+})().catch(e=>{console.error(e);process.exit(1)});
+"""
+        subprocess.run(['node', '-e', script, str(APP/'ps5-resume.js'),
+                        str(APP/'ps5-playback-progress.js'), str(APP/'ps5-next.js')], check=True, timeout=10)
+
     def test_native_progress_ignores_scrub_preview_before_stop(self):
         import polish
         import subprocess
@@ -1425,6 +1567,11 @@ int main() {
  playback_progress_serve(0,"/evo/progress?session=session-37");
  assert(!strcmp(status,"200 OK"));
  assert(!strcmp(body,"{\"positionMs\":0,\"durationMs\":1000000,\"returnToDetail\":true}"));
+ // Ready-frame played flag must not be dropped into 204 when position is 0.
+ s_progress_return_detail=0;s_progress_next_episode=0;s_progress_played=1;
+ playback_progress_serve(0,"/evo/progress?session=session-37");
+ assert(!strcmp(status,"200 OK"));
+ assert(!strcmp(body,"{\"positionMs\":0,\"durationMs\":1000000,\"played\":true}"));
 }
 '''
             probe = root/'progress.cpp'

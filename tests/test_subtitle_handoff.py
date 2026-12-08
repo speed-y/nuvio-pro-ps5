@@ -61,9 +61,15 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
    {...addon('wrong-addon-prefix'),idPrefixes:['other:']}];
   const ctx=vm.createContext({URL,AbortController,__NUVIO_PS5__:ps5,screen,console,
    Router:router,ProfileManager:{getActiveProfileId:()=>profile},
+   computeOpenSubtitlesHash:async()=>{if(ps5)throw new Error('PS5 must skip browser OpenSubtitles range probe');return null;},
    setTimeout(fn,ms){timers.set(++timerId,{fn,ms});return timerId;},clearTimeout(id){timers.delete(id);},
    addonRepository:{getInstalledAddons:async()=>canonical?canonicalAddons:
-     scenario==='ids'?[addon('fast')]:[addon('fast'),addon('slow')],canonicalizeUrl:s=>s},
+     scenario==='ids'?[addon('fast')]:[addon('fast'),addon('slow')],canonicalizeUrl:s=>s,
+     resourceSupportsId(addonObj,resource,id){
+      const prefixes=[...(Array.isArray(resource?.idPrefixes)?resource.idPrefixes:[]),
+       ...(Array.isArray(addonObj?.idPrefixes)?addonObj.idPrefixes:[])].filter(Boolean);
+      return !prefixes.length||prefixes.some(prefix=>String(id||'').startsWith(prefix));
+     }},
    catalogRepository:{getCatalog:async()=>{
     assert(canonical,'Unexpected canonical lookup');
     return {status:'success',data:{items:[{id:'tt123',type:'movie',name:'Fixture',year:'2020'}]}};}},
@@ -123,9 +129,9 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
  const f=await setup({ps5:false});const loading=f.screen.loadSubtitles();await flush();
  f.requests[0].resolve({subtitles:[fast]});await flush();assert.equal(f.screen.subtitles.length,0);
  f.requests[1].resolve({subtitles:[foreign]});await loading;assert.equal(f.screen.subtitles.length,2);
- // Canonical tt lookup: original excludes the valid resource, PS5 adaptation
- // accepts it without admitting incompatible resource types or either prefix.
- for(const [original,ps5,expected] of [[true,true,0],[false,true,1],[false,false,0]]){
+ // Canonical tt lookup: upstream 1.5.3+ checks idPrefixes against all idCandidates
+ // (including resolved canonical tt IDs) without admitting incompatible types/prefixes.
+ for(const [original,ps5,expected] of [[true,true,1],[false,true,1],[false,false,1]]){
   const f=await setup({canonical:true,original,ps5});const loading=f.screen.loadSubtitles();await flush();
   assert.equal(f.requests.length,expected,'canonical resource eligibility');
   if(expected){
@@ -169,7 +175,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
    const pending=[];let preparing,sent;
    const params={itemId:'tt1234567',itemType:'movie'},candidate={id:'stream-one'};
    const screen={params,subtitles:[],refreshTrackDialogs(){},
-     collectStreamSidecarSubtitles:()=>[],buildSubtitleLookupContext:()=>({type:'movie',id:'tt1234567'}),
+     collectStreamSidecarSubtitles:()=>[],buildSubtitleLookupContext:()=>({type:'movie',id:'tt1234567',videoHash:'0123456789abcdef'}),
      mergeSubtitleCandidates:(a,b)=>[...a,...b],isExternalFrameMode:()=>false,
      getStreamCandidateByUrl:()=>candidate,getCurrentStreamCandidate:()=>candidate,
      getEngineFsStateForStream:()=>null,isCurrentSourceLikelyHls:()=>false,
@@ -178,6 +184,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
      prefetchTizenEmbeddedAudioTracks(){},
      loadManifestTrackDataForCurrentStream(){},startTrackDiscoveryWindow(){},schedulePlaybackStallGuard(){}};
    const ctx=vm.createContext({URL,AbortController,setTimeout,clearTimeout,__NUVIO_PS5__:true,
+     computeOpenSubtitlesHash:async()=>null,
      Router:{current:'player',currentParams:params,getCurrentScreen:()=>screen},
      ProfileManager:{getActiveProfileId:()=> 'one'},
      async fetch(url,options){assert.equal(url,'/evo/subtitles');sent=JSON.parse(options.body);return {ok:true};},

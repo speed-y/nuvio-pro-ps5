@@ -3,6 +3,7 @@
 import { Router } from './routerState.js';
 import { NuvioDialog } from '../components/nuvioDialog.js';
 import { initPs5HintBar, initPs5SearchKeyboard, refreshPs5HintBar, requestPs5SearchKeyboard } from './ps5-text-input.js';
+import { inputDevice, noteRemoteMenu } from './input-device.js';
 import { startPs5TvRemoteDiagnostics } from './ps5-tv-remote.js';
 
 function visible(node) {
@@ -175,7 +176,7 @@ async function openItemActions() {
   const screen = Router.getCurrentScreen();
   const node = focusedNode();
   if (!screen || node?.matches?.('input, textarea, select') ||
-    document.body.classList.contains('nuvio-modal-open')) return;
+    document.body.classList.contains('nuvio-modal-open')) return false;
   cancelPendingHoldTimers(screen);
   if (node && screen.isEpisodeHoldTarget?.(node)) screen.openEpisodeHoldMenu(node);
   else if (node && screen.isSeasonHoldTarget?.(node)) screen.openSeasonHoldMenu(node);
@@ -185,11 +186,12 @@ async function openItemActions() {
   else if (node && screen.isHomeHoldTarget?.(node)) screen.openHoldMenuForNode(node);
   else if (node && screen.isPosterHoldTarget?.(node)) await screen.openPosterOptionsMenu(node);
   else if (Router.getCurrent?.() === 'detail' && !screen.container?.querySelector?.('[data-overlay-root], .settings-dialog-backdrop') &&
-    activateControl(screen.container?.querySelector?.('[data-action="toggleLibrary"]'), false)) return;
-  else if (Router.getCurrent?.() === 'stream' && activateControl(screen.container?.querySelector?.('[data-action="refreshStreams"]'))) return;
-  else return;
+    activateControl(screen.container?.querySelector?.('[data-action="toggleLibrary"]'), false)) return true;
+  else if (Router.getCurrent?.() === 'stream' && activateControl(screen.container?.querySelector?.('[data-action="refreshStreams"]'))) return true;
+  else return false;
   // Existing hold menus suppress Enter until release. Release that internal latch.
   dispatchKey('keyup', document.body);
+  return true;
 }
 
 function openDisplayDiagnostics() {
@@ -224,7 +226,9 @@ function openControllerMenu() {
   };
   dialog = new NuvioDialog({
     title: 'Controller menu',
-    subtitle: 'Options / Square: item actions · Triangle: Search',
+    subtitle: (typeof inputDevice === 'function' && inputDevice() === 'remote')
+      ? 'Hold OK / Info: item actions · Yellow: Search · CH-/CH+: tabs'
+      : 'Options / Square: item actions · Triangle: Search',
     buttons: [
       { label: 'Player settings', onAction: () => {
         dismiss();
@@ -290,6 +294,11 @@ export function initPs5Navigation() {
     return false;
   }
   let redirecting = false;
+  let suppressActivateUntil = 0;
+  let enterHoldTimer = 0;
+  function clearEnterHold() {
+    if (enterHoldTimer) { clearTimeout(enterHoldTimer); enterHoldTimer = 0; }
+  }
   window.__nuvioPs5PointerDown = (event) => {
     const node = focusedNode();
     // A pointer press must not change D-pad focus before its click arrives.
@@ -303,6 +312,12 @@ export function initPs5Navigation() {
     // must reach their listeners, not recurse through another Enter event.
     if (redirecting || event.isTrusted === false || event.button !== 0) return;
     if (event.target?.closest?.('#__evoClose')) return;
+    if (Date.now() < suppressActivateUntil) {
+      suppressActivateUntil = 0;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     const node = focusedNode();
     if (node?.matches('input, textarea, select') && node.contains(event.target)) return;
     event.preventDefault();
@@ -321,9 +336,17 @@ export function initPs5Navigation() {
       }
     } finally { redirecting = false; }
   };
+  const lastCrossSource = Object.create(null);
+  function claimCrossSource(action, source, windowMs = 180) {
+    const now = Date.now();
+    const prev = lastCrossSource[action];
+    if (prev && prev.source !== source && now - prev.at < windowMs) return false;
+    lastCrossSource[action] = { source, at: now };
+    return true;
+  }
   let openingOptions = false;
-  function requestItemActions() {
-    if (openingOptions) return;
+  function requestItemActions(source = 'browser') {
+    if (openingOptions || !claimCrossSource('item-actions', source, 180)) return;
     openingOptions = true;
     openItemActions().catch(error => console.warn('PS5 item actions failed', error))
       .finally(() => { openingOptions = false; });
@@ -335,6 +358,20 @@ export function initPs5Navigation() {
     cancelPendingHoldTimers(Router.getCurrentScreen?.());
     openControllerMenu();
   }
+  let openingHoldOk = false;
+  function requestHoldOk() {
+    clearEnterHold();
+    const node = focusedNode();
+    if (openingHoldOk || document.body.classList.contains('nuvio-modal-open') ||
+        node?.matches?.('input, textarea, select')) return;
+    // Suppress the single delayed browser release click that follows holding OK.
+    suppressActivateUntil = Date.now() + 1800;
+    openingHoldOk = true;
+    openItemActions().then(opened => {
+      if (!opened) requestControllerMenu();
+    }).catch(error => console.warn('PS5 hold OK failed', error))
+      .finally(() => { openingHoldOk = false; });
+  }
   let openingSearch = false;
   function requestSearch() {
     if (openingSearch) return;
@@ -342,8 +379,36 @@ export function initPs5Navigation() {
     openSearch().catch(error => console.warn('PS5 Search shortcut failed', error))
       .finally(() => { openingSearch = false; });
   }
-  const SHOULDER_BY_KEY = { F5: 'l1', 116: 'l1', F6: 'r1', 117: 'r1', F7: 'l2', 118: 'l2', F8: 'r2', 119: 'r2' };
+  const SHOULDER_BY_KEY = {
+    F5: 'l1', 116: 'l1', ChannelDown: 'l1',
+    F6: 'r1', 117: 'r1', ChannelUp: 'r1',
+    F7: 'l2', 118: 'l2', ColorF1Green: 'l2',
+    F8: 'r2', 119: 'r2', ColorF0Red: 'r2'
+  };
+  window.addEventListener('keyup', event => {
+    if (event.key === 'Enter' || event.keyCode === 13) clearEnterHold();
+  }, true);
+  window.addEventListener('blur', () => { clearEnterHold(); suppressActivateUntil = 0; });
   window.addEventListener('keydown', event => {
+    if (event.isTrusted && (event.key === 'Enter' || event.keyCode === 13)) {
+      if (event.repeat && Date.now() < suppressActivateUntil) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (!event.repeat) suppressActivateUntil = 0;
+      if (!event.repeat && !enterHoldTimer && !document.body.classList.contains('nuvio-modal-open')) {
+        const node = focusedNode();
+        if (node && !node.matches('input, textarea, select')) {
+          enterHoldTimer = setTimeout(() => {
+            enterHoldTimer = 0;
+            if (claimShortcut('hold-ok', 350)) requestHoldOk();
+          }, 650);
+        }
+      }
+      return;
+    }
+    if (event.isTrusted) clearEnterHold();
     const shoulder = SHOULDER_BY_KEY[event.key] || SHOULDER_BY_KEY[event.keyCode];
     if (shoulder) {
       if (document.querySelector?.('.ps5-search-keyboard')) return;
@@ -356,18 +421,25 @@ export function initPs5Navigation() {
     }
     // Owner's ordered Up, Square, Down, Options diagnostic on build 1031-1013:
     // ArrowUp/38, F2/113, ArrowDown/40, F3/114. Later isolated Triangle: F1/112.
-    if (!['F1', 'F2', 'F3'].includes(event.key) && ![112, 113, 114].includes(event.keyCode)) return;
-    const isTriangle = event.key === 'F1' || event.keyCode === 112;
-    const isSquare = event.key === 'F2' || event.keyCode === 113;
+    const isTriangle = event.key === 'F1' || event.keyCode === 112 || event.key === 'ColorF2Yellow';
+    const isSquare = event.key === 'F2' || event.keyCode === 113 || event.key === 'Info';
+    const isOptions = event.key === 'F3' || event.keyCode === 114 || event.key === 'ContextMenu';
+    if (!isTriangle && !isSquare && !isOptions) return;
     // The keyboard owns Triangle/Space and Square/Delete while it is open.
     if (document.body.classList.contains('nuvio-modal-open') && (isTriangle || isSquare)) return;
-    // The PIN overlay owns Square/Backspace while it is open.
-    if (isSquare && Router.getCurrentScreen()?.container?.querySelector('[data-overlay-root="pin"]')) return;
+    // The PIN overlay owns Square/Backspace while it is open; deduplicate with native poll.
+    if (isSquare && Router.getCurrentScreen()?.container?.querySelector('[data-overlay-root="pin"]')) {
+      if (!event.repeat && !claimCrossSource('pin-backspace', 'browser', 180)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
     event.preventDefault();
     event.stopImmediatePropagation();
     if (!event.repeat) {
       if (isTriangle) requestSearch();
-      else if (isSquare) requestItemActions();
+      else if (isSquare) requestItemActions('browser');
       else requestControllerMenu();
     }
   }, true);
@@ -377,6 +449,7 @@ export function initPs5Navigation() {
   // The native hook is absent in desktop previews. Do not hammer their server.
   if (!window.__evoHook) return;
   document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { clearEnterHold(); suppressActivateUntil = 0; }
     imageDiagnostic('ps5 visibility hidden=' + Number(document.hidden));
   });
   // Private-candidate diagnostics: observe the failing console before changing
@@ -481,8 +554,9 @@ export function initPs5Navigation() {
   }
   const SHORTCUT_ACTION_NAMES = { 2: 'r2', 3: 'l1', 4: 'r1', 5: 'l2', 6: 'touchpad' };
   let previous = null;
+  let lastNativeRemote = null;
   function poll() {
-    if (document.hidden) { previous = null; setTimeout(poll, 250); return; }
+    if (document.hidden) { previous = null; lastNativeRemote = null; setTimeout(poll, 250); return; }
     const request = new XMLHttpRequest();
     request.open('GET', '/evo/controller', true);
     request.timeout = 1500;
@@ -491,8 +565,23 @@ export function initPs5Navigation() {
       try {
         const next = JSON.parse(request.responseText);
         if (!Number.isInteger(next.options) || !Number.isInteger(next.menu)) { previous = null; return; }
+        if (next.remoteMenu === 1) noteRemoteMenu();
+        if (typeof next.remote === 'number' && window.__nuvioNoteInput) {
+          if (lastNativeRemote === null || next.remote !== lastNativeRemote) {
+            lastNativeRemote = next.remote;
+            const target = next.remote === 1 ? 'remote' : 'controller';
+            const current = typeof inputDevice === 'function' ? inputDevice() : window.__NUVIO_INPUT_DEVICE__;
+            if (current !== target) window.__nuvioNoteInput(target, performance.now());
+          }
+        }
         if (previous) {
-          if (next.menu !== previous.menu) window.dispatchEvent(new Event('nuvio:controller-menu'));
+          if (next.menu !== previous.menu) {
+            if (document.querySelector?.('.ps5-search-keyboard')) {
+              window.dispatchEvent(new CustomEvent('nuvio:keyboard-shortcut', { detail: 'space' }));
+            } else {
+              window.dispatchEvent(new Event('nuvio:controller-menu'));
+            }
+          }
           if (next.options !== previous.options) window.dispatchEvent(new Event('nuvio:options'));
           if (Number.isInteger(next.navigation) && Number.isInteger(previous.navigation) &&
               next.navigation !== previous.navigation &&
@@ -501,11 +590,23 @@ export function initPs5Navigation() {
           }
           if (Number.isInteger(next.keyboard) && Number.isInteger(previous.keyboard) &&
               next.keyboard !== previous.keyboard) {
-            if (document.body.classList.contains('nuvio-modal-open')) {
-              if ([1, 2, 3, 4].includes(next.shortcut)) {
-                window.dispatchEvent(new CustomEvent('nuvio:keyboard-shortcut', {
-                  detail: ['shift', 'submit', 'left', 'right'][next.shortcut - 1]
-                }));
+            if (next.shortcut === 8) {
+              if (claimShortcut('hold-ok', 350)) requestHoldOk();
+            } else if (next.shortcut === 7) {
+              if (document.querySelector?.('.ps5-search-keyboard')) {
+                window.dispatchEvent(new CustomEvent('nuvio:keyboard-shortcut', { detail: 'delete' }));
+              } else if (Router.getCurrentScreen()?.container?.querySelector('[data-overlay-root="pin"]')) {
+                if (claimCrossSource('pin-backspace', 'native', 180)) {
+                  const pinTarget = focusedNode() || document.body;
+                  dispatchKey('keydown', pinTarget, 'Backspace', 8);
+                }
+              } else if (!document.body.classList.contains('nuvio-modal-open')) {
+                requestItemActions('native');
+              }
+            } else if (document.body.classList.contains('nuvio-modal-open')) {
+              const kbDetail = { 1: 'shift', 2: 'submit', 3: 'left', 4: 'right', 5: 'shift' }[next.shortcut];
+              if (kbDetail) {
+                window.dispatchEvent(new CustomEvent('nuvio:keyboard-shortcut', { detail: kbDetail }));
               }
               if ([3, 4].includes(next.shortcut) && !document.querySelector?.('.ps5-search-keyboard')) {
                 const modalAction = SHORTCUT_ACTION_NAMES[next.shortcut];

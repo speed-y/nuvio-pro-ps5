@@ -333,6 +333,240 @@ int main(int argc, char **argv) {
             self.assertEqual(results[0][:5], ['1 1.125 2.250 Hello', '0', '0', '1 1.125 2.250 Hello', '0'])
             self.assertEqual(results[1], ['1 1.125 2.250 Hello'] * 4 + ['1 3599.125 3600.250 Hello', '0'])
 
+    def test_clean_line_tags_entities_and_multiline_safety(self):
+        original = source_file('media/src/evo_subtitle.c')
+        adapted = native_subtitles.patch_subtitle_source(original)
+        stub = '#include <stdio.h>\n#include <string.h>\n'
+        main = r'''
+static void check(const char *in) {
+    char out[512];
+    prospero_subtitle_clean_line(in, out, sizeof(out));
+    for (const char *p = out; *p; p++) {
+        if (*p == '\n') fputs("\\n", stdout);
+        else putchar(*p);
+    }
+    putchar('\n');
+}
+int main(void) {
+    check("&lt;i&gt;Whispered&lt;/i&gt;");
+    check("&lt;I&gt;Line 1&lt;/I&gt;\n&lt;i&gt;Line 2&lt;/i&gt;");
+    check("<i></i>");
+    check("<italic>Styled</italic>");
+    check("First<br/>Second");
+    check("First <3\nSecond");
+    check("a < b and c > d");
+    check("{\\i1}Ass\\NLine\\htwo{\\i0}");
+    check("<00:01:02.500>Timed");
+    check("&amp;lt;i&amp;gt;Double&amp;lt;/i&amp;gt;");
+    check("&#060;i&#062;Numeric&#x003C;/i&#x003E;");
+    check("< i >Spaced</ i >");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            results = []
+            for source in (original, adapted):
+                trim = region(source, 'void prospero_subtitle_trim(\n',
+                              '/* External SRT and WebVTT') if '/* External SRT and WebVTT' in source else region(
+                    source, 'void prospero_subtitle_trim(\n', 'static int prospero_subtitle_parse_timing(\n')
+                clean_anchor = 'static int prospero_subtitle_ascii_ieq(' if 'prospero_subtitle_ascii_ieq' in source else 'static void prospero_subtitle_clean_line(\n'
+                clean = region(source, clean_anchor, '\n\nstatic void prospero_subtitle_append_text(\n')
+                results.append(compile_run(stub + trim + clean + main, tmp).splitlines())
+            # Before: &lt;i&gt; became literal <i>, <br/> joined lines, bare < ate line 2.
+            self.assertEqual(results[0][0], '<i>Whispered</i>')
+            self.assertEqual(results[0][4], 'FirstSecond')
+            self.assertEqual(results[0][5], 'First')
+            # After: entities stripped when forming tags, <br/> splits, bare < preserves line 2.
+            self.assertEqual(results[1], [
+                'Whispered',
+                'Line 1\\nLine 2',
+                '',
+                'Styled',
+                'First\\nSecond',
+                'First <3\\nSecond',
+                'a < b and c > d',
+                'Ass\\nLine two',
+                'Timed',
+                'Double',
+                'Numeric',
+                'Spaced',
+            ])
+
+    def test_osd_caption_word_wrap_keeps_long_lines_within_1560px(self):
+        osd = native_subtitles.patch_osd_source(source_file('ui_kit/src/evo_hui_osd.cpp'))
+        wrap_fn = region(osd, 'std::vector<std::string> wrap_caption_lines(', '\n\nstd::vector<std::string> split_lines(')
+        harness = r'''
+#include <cassert>
+#include <cstddef>
+#include <string>
+#include <vector>
+namespace ui {
+struct FontRef {
+    float measure(const std::string &s, float sz) const {
+        return static_cast<float>(s.size()) * (sz * 0.6f);
+    }
+};
+}
+''' + wrap_fn + r'''
+int main() {
+    ui::FontRef font;
+    // 70 ASCII chars at sz=50 => 2100 px (> 1560 px): must wrap into >= 2 lines <= 1560 px.
+    std::string long_line = "This is a long subtitle cue that would clip off screen without wrapping.";
+    auto wrapped = wrap_caption_lines(font, {long_line}, 50.0f, 1560.0f);
+    assert(wrapped.size() >= 2);
+    for (const auto &l : wrapped) assert(font.measure(l, 50.0f) <= 1560.0f);
+    // Explicit multi-line cues remain separate paragraphs.
+    auto two = wrap_caption_lines(font, {"Line one", "Line two"}, 50.0f, 1560.0f);
+    assert(two.size() == 2 && two[0] == "Line one" && two[1] == "Line two");
+    // Unbroken long token wraps at codepoint boundaries without overflowing.
+    std::string unbroken(80, 'W');
+    auto broken = wrap_caption_lines(font, {unbroken}, 50.0f, 1560.0f);
+    assert(broken.size() >= 2);
+    for (const auto &l : broken) assert(font.measure(l, 50.0f) <= 1560.0f);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            compile_run(harness, tmp, cpp=True)
+
+    def test_overlapping_external_and_embedded_cues_and_pgs_multirect(self):
+        if not shutil.which('pkg-config'):
+            self.skipTest('pkg-config unavailable')
+        flags = subprocess.run(
+            ['pkg-config', '--cflags', '--libs', 'libavformat', 'libavcodec', 'libavutil'],
+            capture_output=True, text=True)
+        if flags.returncode:
+            self.skipTest('Host FFmpeg development libraries unavailable')
+        original = source_file('media/src/evo_subtitle.c')
+        adapted = native_subtitles.patch_subtitle_source(original)
+        languages = source_file('media/src/evo_langpref.c')
+        prelude = r'''
+#include <assert.h>
+#include <libavformat/avformat.h>
+#include "evo_subsync.h"
+AVFormatContext *play_fmt;
+int player_paused, audio_stream_index = -1;
+double resume_base_offset_seconds, requested_resume_seek_pos, video_clock_seconds;
+volatile double audio_clock_seconds;
+int audio_handle;
+long long controls_last_used_ms;
+long long now_ms(void) { return 100; }
+void toast(const char *t, const char *m) { (void)t; (void)m; }
+double evo_pb_position_s(void) { return 0; }
+int prospero_request_inplace_seek(double s, int p) { (void)s; (void)p; return 1; }
+int start_video_playback_at(const char *p, double s) { (void)p; (void)s; return 0; }
+void evo_subsync_cancel(void) {}
+int evo_subsync_path_supported(const char *p) { (void)p; return 0; }
+int evo_subsync_running(void) { return 0; }
+int evo_subsync_start(const char *a, int b, int c, const double *d, const double *e, int f) {
+    (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; return 0;
+}
+int evo_subsync_take_result(evo_subsync_result_t *r) { (void)r; return 0; }
+int evo_subsync_progress(void) { return 0; }
+const char *evo_subsync_ratio_label(double s) { (void)s; return NULL; }
+int evo_ntfs_is_url(const char *p) { (void)p; return 0; }
+int evo_ntfs_read_file(const char *p, unsigned char **o, size_t *l, size_t c) {
+    (void)p;(void)o;(void)l;(void)c; return -1;
+}
+char *evo_charset_to_utf8(const unsigned char *r, size_t l, const char *p, const char **n) {
+    (void)p; *n = "UTF-8"; char *s = malloc(l + 1); if (s) { memcpy(s, r, l); s[l] = 0; } return s;
+}
+void evo_boot_log(const char *fmt, ...) { (void)fmt; }
+'''
+        main = r'''
+static void print_escaped(const char *s) {
+    for (const char *p = s; p && *p; p++) {
+        if (*p == '\n') fputs("\\n", stdout);
+        else putchar(*p);
+    }
+    putchar('\n');
+}
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    /* 1. External SRT with overlapping simultaneous cues. */
+    assert(prospero_subtitle_load_file(argv[1]) == 2);
+    const ProsperoSubtitleCue *ext = prospero_subtitle_active_cue(2.0);
+    assert(ext);
+    print_escaped(ext->text);
+
+    /* 2. Embedded slot with overlapping simultaneous cues + duplicate. */
+    prospero_embedded_subtitle_reset();
+    prospero_embedded_subtitle_add_cue(SUB_PRIMARY, 1.0, 5.0, "Top line");
+    prospero_embedded_subtitle_add_cue(SUB_PRIMARY, 1.0, 5.0, "Top line");
+    prospero_embedded_subtitle_add_cue(SUB_PRIMARY, 1.5, 5.0, "Bottom line");
+    char emb[768];
+    assert(prospero_embedded_subtitle_text_at(2.0, emb, sizeof(emb)));
+    print_escaped(emb);
+
+    /* 3. Multi-rect PGS cue: rect 0 has opaque index 0 & 2 colors; rect 1 uses
+     * its own palette at index 5 and overlaps rect 0 with a transparent pixel. */
+    uint32_t pal0[256] = {0};
+    pal0[0] = 0xff112233u; /* ARGB: opaque at index 0! */
+    pal0[1] = 0x00000000u; /* transparent */
+    uint8_t pix0[4] = {0, 0, 0, 0}; /* 2x2 at (10, 10) */
+
+    uint32_t pal1[256] = {0};
+    pal1[0] = 0x00000000u; /* transparent */
+    pal1[5] = 0xff445566u; /* ARGB: opaque at index 5 (outside rect 0's nb_colors) */
+    uint8_t pix1[4] = {0, 5, 5, 5}; /* 2x2 at (11, 11), top-left overlaps (11,11) transparently */
+
+    AVSubtitleRect r0 = {0}, r1 = {0};
+    r0.type = SUBTITLE_BITMAP; r0.x = 10; r0.y = 10; r0.w = 2; r0.h = 2;
+    r0.nb_colors = 2; r0.linesize[0] = 2; r0.data[0] = pix0; r0.data[1] = (uint8_t *)pal0;
+    r1.type = SUBTITLE_BITMAP; r1.x = 11; r1.y = 11; r1.w = 2; r1.h = 2;
+    r1.nb_colors = 8; r1.linesize[0] = 2; r1.data[0] = pix1; r1.data[1] = (uint8_t *)pal1;
+    AVSubtitleRect *rects[2] = {&r0, &r1};
+    AVSubtitle sub = {0};
+    sub.num_rects = 2;
+    sub.rects = rects;
+
+    prospero_sub_slot_add_bitmap(SUB_PRIMARY, &sub, 1.0, 5.0);
+    ProsperoSubtitleImage img = {0};
+    assert(prospero_embedded_subtitle_image_at(2.0, &img));
+    /* Composed box is 3x3 at (10,10):
+     * (0,0)=rect0 opaque, (2,0)=gap (must be transparent),
+     * (1,1)=rect0 opaque overlapped by rect1 transparent (must stay rect0),
+     * (2,2)=rect1 opaque (must be rect1 color 0xff665544 in AABBGGRR). */
+    printf("pgs %08x %08x %08x %08x\n",
+           img.pixels[0], img.pixels[2], img.pixels[4], img.pixels[8]);
+    prospero_embedded_subtitle_close();
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for include in ('include/evo_ntfs.h', 'include/evo_boot_log.h',
+                            'media/include/evo_subtitle.h', 'media/include/evo_langpref.h',
+                            'media/include/evo_charset.h', 'media/include/evo_audio_out.h',
+                            'media/include/evo_subsync.h', 'media/include/evo_demux.h',
+                            'media/include/evo_playback.h', 'media/include/evo_packet_queue.h'):
+                (directory / Path(include).name).write_text(source_file(include))
+            srt = directory / 'overlap.srt'
+            srt.write_text(
+                '1\n00:00:01,000 --> 00:00:04,000\n&lt;i&gt;Speaker A&lt;/i&gt;\n\n'
+                '2\n00:00:01,500 --> 00:00:04,000\nSpeaker B\n\n')
+            results = []
+            for source in (original, adapted):
+                results.append(compile_run(
+                    prelude + source + languages + main, tmp, [srt],
+                    extra_flags=['-I', tmp, '-ffunction-sections', '-fdata-sections',
+                                 '-Wl,-dead_strip' if sys.platform == 'darwin' else '-Wl,--gc-sections',
+                                 '-pthread', *flags.stdout.split()]).splitlines())
+            # Before: external showed only one cue (with literal <i>!), embedded dropped line 1,
+            # PGS gap was opaque (0xff332211) and rect 1 (index 5) was invisible (00000000).
+            self.assertEqual(results[0], [
+                '<i>Speaker A</i>',
+                'Bottom line',
+                'pgs ff332211 ff332211 ff332211 00000000',
+            ])
+            # After: both external & embedded show both lines cleanly, PGS gap is transparent,
+            # rect 0 survives rect 1's transparent overlap, and rect 1 renders its own palette color.
+            self.assertEqual(results[1], [
+                'Speaker A\\nSpeaker B',
+                'Top line\\nBottom line',
+                'pgs ff332211 00000000 ff332211 ff665544',
+            ])
+
     def test_timing_validation_and_truncated_inputs(self):
         source = '#include <string.h>\n#include <assert.h>\n' + native_subtitles.TIMING_PARSER + r'''
 int main(void) {
@@ -424,14 +658,18 @@ int main(int argc,char **argv){
     def test_adapter_rejects_repeat_or_drift_before_writing(self):
         subtitle = source_file('media/src/evo_subtitle.c')
         controller = source_file('core/src/services/PlaybackController.cpp')
+        osd = source_file('ui_kit/src/evo_hui_osd.cpp')
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp)
             s = app / 'media/src/evo_subtitle.c'
             c = app / 'core/src/services/PlaybackController.cpp'
+            o = app / 'ui_kit/src/evo_hui_osd.cpp'
             s.parent.mkdir(parents=True)
             c.parent.mkdir(parents=True)
+            o.parent.mkdir(parents=True)
             s.write_text(subtitle)
             c.write_text(controller.replace(native_subtitles.REMOTE_WRITE, 'changed'))
+            o.write_text(osd)
             with self.assertRaises(RuntimeError):
                 native_subtitles.patch_native(app)
             self.assertEqual(s.read_text(), subtitle)

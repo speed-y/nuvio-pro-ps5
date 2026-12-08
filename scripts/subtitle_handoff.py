@@ -57,12 +57,10 @@ def patch_local_file_source(source):
 
 def patch_repository_source(source):
     from native_subtitles import _replace
-    source = _replace(source, '        return this.supportsType(resource, normalizedType, normalizedId);',
-                      '''        if (!globalThis.__NUVIO_PS5__)
-          return this.supportsType(resource, normalizedType, normalizedId);
-        return this.buildActualIdCandidates(normalizedType, idCandidates, videoId, {
-          ...options, idPrefixes: addon?.idPrefixes
-        }).some((candidate) => this.supportsType(resource, normalizedType, candidate));''')
+    # Upstream 1.5.3 compares add-on idPrefixes against all idCandidates via
+    # addonRepository.resourceSupportsId; verify that anchor still exists.
+    if source.count('addonRepository.resourceSupportsId(addon, resource, candidateId)') != 1:
+        raise RuntimeError('Pinned external subtitle anchor changed')
     # Like streamRepository's onChunk option, publish successful request
     # chunks. Do not wait for all addons or later IDs within the same addon.
     source = _replace(source, '      subtitles.forEach((subtitle) => {',
@@ -128,7 +126,7 @@ def patch_loader_source(source):
         raise RuntimeError('Pinned subtitle publication region changed')
     publication = start + source.split(start, 1)[1].split(end, 1)[0] + '        this.refreshTrackDialogs();\n'
     source = _replace(source, publication, '        publishSubtitles(repositorySubtitles);\n')
-    source = _replace(source, '      const subtitleLookup = this.buildSubtitleLookupContext();', '''      const subtitleLookup = this.buildSubtitleLookupContext();
+    source = _replace(source, '      let subtitleLookup = this.buildSubtitleLookupContext();', '''      let subtitleLookup = this.buildSubtitleLookupContext();
       const ps5 = globalThis.__NUVIO_PS5__;
       const params = this.params, mount = this.playerMountToken;
       const routeParams = ps5 ? Router.currentParams : null;
@@ -147,6 +145,19 @@ def patch_loader_source(source):
       const publishSubtitles = (repositorySubtitles) => {
         if (!current()) return;
 ''' + publication + '''      };''')
+    # Skip browser Range hash probes on PS5 so subtitle discovery does not spend
+    # the 4-second native handoff budget or hit rate-limited media hosts.
+    source = _replace(source, '''      if (
+        subtitleLookup.id &&''', '''      if (
+        !ps5 &&
+        subtitleLookup.id &&''')
+    source = _replace(source, '''      if (requestToken !== this.subtitleLoadToken) {
+        return;
+      }
+      try {''', '''      if (!current()) {
+        return;
+      }
+      try {''')
     source = _replace(source, '                season: subtitleLookup.season,', '''                ...(ps5 ? { onChunk: (result) => {
                   if (!current() || result?.status !== "success" || !Array.isArray(result.data)) return;
                   partialSubtitles = this.mergeSubtitleCandidates(partialSubtitles, result.data);
@@ -188,10 +199,10 @@ def patch_native(app):
     replace(web, "window.__nuvioPreparePresentation?window.__nuvioPreparePresentation():Promise.resolve(true)]",
             "window.__nuvioPreparePresentation?window.__nuvioPreparePresentation():Promise.resolve(true),"
             "window.__nuvioPrepareSubtitles?window.__nuvioPrepareSubtitles():Promise.resolve(true)]")
-    replace(web, 'if(v[1]!==null)play(v[0]);', 'if(v[1]!==null&&v[2]!==null)play(v[0]);')
-    replace(web, 'if(ok)launch();else done=0;',
-            'if(ok&&window.__nuvioSendSubtitles){window.__nuvioSendSubtitles(session).then(function(sent){if(sent)launch();else done=0;});}'
-            'else if(ok)launch();else done=0;')
+    replace(web, 'if(v[1]!==null)play(v[0]);else reset();', 'if(v[1]!==null&&v[2]!==null)play(v[0]);else reset();')
+    replace(web, 'if(ok)launch();else reset();',
+            'if(ok&&window.__nuvioSendSubtitles){window.__nuvioSendSubtitles(session).then(function(subOk){if(subOk)launch();else reset();},reset);}'
+            'else if(ok)launch();else reset();')
     header = app / 'include/evo_webui.h'
     header.write_text(header.read_text() + '\n#ifdef __cplusplus\nextern "C"\n#endif\n'
                       'void evo_webui_import_subtitles(char *key, size_t cap);\n')

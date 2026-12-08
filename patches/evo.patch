@@ -257,7 +257,11 @@
  #include "evo/fsm/StateMachine.hpp"
  
  namespace evo {
-@@ -53,6 +55,18 @@
+@@ -50,9 +52,25 @@
+     bool isStatsForNerdsVisible() const { return m_showStatsForNerds; }
+     void toggleStatsForNerds();
+     bool hasActiveOverlay() const;
++    bool isStillWatching() const { return m_nextEpisodeState >= 1000; }
      double subtitleClockSeconds() const;
  
  private:
@@ -265,12 +269,15 @@
 +    int nextEpisode(int action = 0) const;
 +    int m_nextEpisodeState = 0;
 +    bool m_playbackEnded = false;
++    bool nextEpisodeCardVisible(uint64_t now) const;
 +    void updateNuvioPresentation(uint64_t now);
 +    void fillNuvioPresentation(evo_playback_osd_params_t &p);
 +    nuvio_presentation_view_t m_nuvioView{};
 +    char m_nuvioClock[64]{};
 +    std::string m_nuvioRecommendation;
 +    uint64_t m_nuvioEndSuggestionSince = 0;
++    uint64_t m_nuvioEndSuggestionHoldUntil = 0;
++    int m_nuvioEndSuggestionKind = 0;
 +    uint64_t m_nuvioWaitSince = 0;
 +    int m_nuvioWaitReports = 0;
      void initPlayerStateMachine();
@@ -310,7 +317,7 @@
  } PS5_PadData;
  
  static_assert(offsetof(PS5_PadData, touchData) == 52, "touchData offset mismatch");
-@@ -134,6 +139,125 @@
+@@ -134,6 +139,560 @@
  extern int screen;
  long long now_ms(void);
  }
@@ -320,6 +327,7 @@
 + * ee4c47dc0d617b3bc8f35108f9956baf228a1322:
 + * src/joystick/ps5/SDL_ps5joystick.h and src/video/ps5/SDL_ps5remote.c.
 + * This is NOT Remote Play. No browser event is synthesized here.
++ * Code indexes are remote_key_map in that file. Unknown indexes are not mapped.
 + *
 + * Simple DirectMedia Layer
 + * Copyright (C) 1997-2024 Sam Lantinga <slouken@libsdl.org>
@@ -342,42 +350,326 @@
 + * Altered for Nuvio: independent polling, owned/borrowed handle tracking,
 + * browser suspension, failure backoff and native action translation only.
 + */
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <unistd.h>
++namespace hui { namespace ui {
++void set_remote_glyphs(bool on);
++void set_remote_menu_seen(bool on);
++} }
++#ifndef NUVIO_REMOTE_LEARN_PATH
++#define NUVIO_REMOTE_LEARN_PATH "/data/nuvio/remote-learn"
++#endif
++#ifndef NUVIO_REMOTE_MAP_PATH
++#define NUVIO_REMOTE_MAP_PATH "/data/nuvio/remote-map"
++#endif
 +extern "C" int scePadGetHandle(int user_id, int type, int index);
 +extern "C" int scePadClose(int handle);
++void toast(const char *title, const char *msg);
++void toast_sticky(const char *title, const char *msg);
++void toast_dismiss(void);
 +
 +class NuvioTvRemote {
 +    static constexpr int SystemUser = 0xff;
 +    static constexpr int RemotePort = 16;
 +    static constexpr unsigned AlreadyOpened = 0x80920004u;
++    static constexpr uint32_t WakeBit = 0x01000000u;
++    static constexpr int ActPlay = 16;
++    static constexpr int ActPause = 17;
++    static constexpr int ActSeek = 18;
++    static constexpr int ActMenu = 19;
++    static constexpr int ActWake = 20;
++    static constexpr int ActChapters = 21;
++    struct Key { uint8_t act; uint8_t player; uint8_t arg; };
++    struct Item { uint8_t act; const char *label; };
++    struct Name { const char *name; uint8_t act; uint8_t arg; uint8_t player; };
++    struct Saved { uint8_t used; uint8_t act; uint8_t arg; uint8_t player; };
++    static const Key kKeys[46];
++    static const Item kMenu[9];
++    static const Name kNames[];
++    static const int kNameCount;
 +    int handle = -1;
 +    bool owned = false;
 +    bool waitNeutral = false;
 +    uint64_t retryAt = 0;
 +    uint32_t previous = 0;
++    int transport = 0;
++    int seekPercent = -1;
++    bool learn = false;
++    bool learnKnown = false;
++    uint64_t learnCheckAt = 0;
++    uint8_t shownCode = 0;
++    uint32_t shownButtons = 0;
++    bool menuOpen = false;
++    bool menuDirty = false;
++    bool menuIgnoreSelect = false;
++    int menuIndex = 0;
++    bool holdingMenu = false;
++    uint64_t menuDownAt = 0;
++    uint32_t menuNav = 0;
++    uint8_t bindCode = 0;
++    Saved saved[256]{};
++    uint64_t mapCheckAt = 0;
++    bool openChapters = false;
++    bool hadPress = false;
++    bool sawMenu = false;
++    bool wasBrowser = false;
++    bool holdingBrowserOk = false;
++    bool browserHoldOk = false;
++    uint64_t browserOkDownAt = 0;
++    uint32_t trackedButtons = 0;
++    uint8_t trackedCode = 0;
++    uint32_t suppressButtons = 0;
++    uint8_t suppressCode = 0;
 +
 +    void detach() {
-+        // GetHandle borrows an existing handle. Never close another owner's.
 +        if (owned && handle > 0) scePadClose(handle);
 +        handle = -1;
 +        owned = false;
 +    }
 +
++    void refreshLearn(uint64_t now) {
++        if (now < learnCheckAt) return;
++        learnCheckAt = now + 500;
++        const bool on = access(NUVIO_REMOTE_LEARN_PATH, F_OK) == 0 ||
++                        access("/mnt/usb0/evo_remote_learn", F_OK) == 0;
++        if (learn && !on) toast_dismiss();
++        if (on != learn) { shownCode = 0xff; shownButtons = 0xffffffffu; }
++        learn = on;
++        learnKnown = true;
++        loadMap(now);
++    }
++
++    const char *nameFor(uint8_t act, uint8_t arg) const {
++        if (act == ActSeek) return nullptr;
++        for (int i = 0; i < kNameCount; ++i)
++            if (kNames[i].act == act && kNames[i].arg == arg) return kNames[i].name;
++        return nullptr;
++    }
++
++    void loadMap(uint64_t now) {
++        if (now < mapCheckAt) return;
++        mapCheckAt = now + 500;
++        std::memset(saved, 0, sizeof saved);
++        std::FILE *file = std::fopen(NUVIO_REMOTE_MAP_PATH, "r");
++        if (!file) return;
++        char line[64];
++        while (std::fgets(line, sizeof line, file)) {
++            if (line[0] == '#' || line[0] == '\n') continue;
++            unsigned code = 0;
++            char name[32] = {};
++            if (std::sscanf(line, "%u %31s", &code, name) != 2 || code == 0 || code > 255)
++                continue;
++            if (std::strncmp(name, "seek", 4) == 0) {
++                saved[code].used = 1;
++                saved[code].act = ActSeek;
++                saved[code].arg = static_cast<uint8_t>(std::atoi(name + 4));
++                saved[code].player = 1;
++                continue;
++            }
++            for (int i = 0; i < kNameCount; ++i) {
++                if (std::strcmp(kNames[i].name, name) == 0) {
++                    saved[code] = {1, kNames[i].act, kNames[i].arg, kNames[i].player};
++                    break;
++                }
++            }
++        }
++        std::fclose(file);
++    }
++
++    void saveBind(uint8_t code, uint8_t act) {
++        if (code == 0 || code == 13 || code == 15 || code == 18 || code == 43) return;
++        saved[code].used = 1;
++        saved[code].act = act;
++        saved[code].arg = 0;
++        saved[code].player = (act == 1 || act == 2 || act == 3) ? 0 : 1;
++        std::FILE *file = std::fopen(NUVIO_REMOTE_MAP_PATH, "w");
++        if (!file) return;
++        std::fputs("# code action\n", file);
++        for (int i = 1; i < 256; ++i) {
++            if (!saved[i].used) continue;
++            if (saved[i].act == ActSeek)
++                std::fprintf(file, "%d seek%d\n", i, saved[i].arg);
++            else if (const char *name = nameFor(saved[i].act, saved[i].arg))
++                std::fprintf(file, "%d %s\n", i, name);
++        }
++        std::fclose(file);
++        mapCheckAt = 0;
++    }
++
++    void showLearn(uint8_t code, uint32_t buttons) {
++        if (!learn || menuOpen) return;
++        if (code == shownCode && buttons == shownButtons) return;
++        shownCode = code;
++        shownButtons = buttons;
++        char text[64];
++        std::snprintf(text, sizeof text, "code %u buttons 0x%08x", code, buttons);
++        toast_sticky("REMOTE", text);
++    }
++
++    void showMenu(uint8_t code) {
++        char text[96];
++        const int count = static_cast<int>(sizeof kMenu / sizeof kMenu[0]);
++        if (learn)
++            std::snprintf(text, sizeof text, "%d/%d %s code %u", menuIndex + 1, count,
++                          kMenu[menuIndex].label, code);
++        else
++            std::snprintf(text, sizeof text, "%d/%d %s", menuIndex + 1, count,
++                          kMenu[menuIndex].label);
++        toast_sticky("REMOTE", text);
++    }
++
++    void openMenu() {
++        if (menuOpen) return;
++        menuOpen = true;
++        menuIndex = 0;
++        menuNav = 0;
++        menuDirty = true;
++        menuIgnoreSelect = true;
++    }
++
++    uint32_t maskFor(uint8_t act) const {
++        using namespace evo::PadButtons;
++        switch (act) {
++            case 1: return Cross;
++            case 2: return Circle;
++            case 3: return Options;
++            case 4: return Left;
++            case 5: return Right;
++            case 6: return Up;
++            case 7: return Down;
++            case 8: return L1;
++            case 9: return R1;
++            case 10: return L2;
++            case 11: return R2;
++            case 12: return Triangle;
++            case 13: return Square;
++            case 14: return R3;
++            case 15: return TouchPadRight;
++            case ActWake: return WakeBit;
++            default: return 0;
++        }
++    }
++
++    uint32_t menuFrame(uint8_t code, uint32_t basic) {
++        using namespace evo::PadButtons;
++        const int count = static_cast<int>(sizeof kMenu / sizeof kMenu[0]);
++        const uint32_t nav = basic & (Up | Down | Cross | Circle);
++        const uint32_t edge = nav & ~menuNav;
++        menuNav = nav;
++        if (menuIgnoreSelect && code != 13 && !(basic & Cross)) menuIgnoreSelect = false;
++        const bool choose = !menuIgnoreSelect && ((code == 13) || (edge & Cross));
++        const bool back = (code == 15) || (code == 43) || (edge & Circle);
++        if (choose) {
++            const uint8_t act = kMenu[menuIndex].act;
++            if (learn) saveBind(bindCode, act);
++            menuOpen = false;
++            toast_dismiss();
++            if (act == ActMenu) { openMenu(); return previous = 0; }
++            suppressButtons = basic & Cross;
++            suppressCode = (code == 13) ? code : 0;
++            if (act == ActChapters) { openChapters = true; return previous = 0; }
++            return previous = maskFor(act);
++        }
++        if (back) {
++            menuOpen = false;
++            suppressButtons = basic & Circle;
++            suppressCode = (code == 15 || code == 43) ? code : 0;
++            toast_dismiss();
++            return previous = 0;
++        }
++        int next = menuIndex;
++        if (edge & Up) next = (menuIndex + count - 1) % count;
++        if (edge & Down) next = (menuIndex + 1) % count;
++        if (next != menuIndex) {
++            menuIndex = next;
++            menuDirty = true;
++        }
++        if (menuDirty) {
++            menuDirty = false;
++            showMenu(code);
++        }
++        return previous = 0;
++    }
++
 +public:
 +    uint32_t buttons() const { return previous; }
++    bool pressed() const { return hadPress; }
++    bool menuSeen() const { return sawMenu; }
++    bool consumeBrowserHoldOk() {
++        const bool v = browserHoldOk;
++        browserHoldOk = false;
++        return v;
++    }
 +
 +    void shutdown() {
 +        detach();
 +        previous = 0;
 +        retryAt = 0;
++        transport = 0;
++        seekPercent = -1;
++        if (menuOpen || learn) toast_dismiss();
++        menuOpen = false;
++        holdingMenu = false;
++        holdingBrowserOk = false;
++        browserHoldOk = false;
++        wasBrowser = false;
++        openChapters = false;
++        suppressButtons = 0;
++        suppressCode = 0;
 +        waitNeutral = true;
 +    }
 +
-+    uint32_t poll(bool browserOwnsInput, bool player, uint64_t now) {
-+        if (browserOwnsInput) {
-+            // Do not retain our port, poll or replay input across the browser.
-+            shutdown();
-+            return 0;
++    void applyPlayer(bool allow = true) {
++        if (!allow) {
++            openChapters = false;
++            seekPercent = -1;
++            transport = 0;
++            return;
 +        }
++        auto *playback = evo::Application::getInstance().getPlaybackController();
++        if (openChapters) {
++            openChapters = false;
++            auto *meta = evo::Application::getInstance().getMediaMetadataService();
++            auto *screens = evo::Application::getInstance().getScreenManager();
++            if (meta && screens && meta->getChapterCount() > 0)
++                screens->navigateTo(evo::ScreenId::ChapterPicker);
++        }
++        if (seekPercent >= 0) {
++            const int percent = seekPercent;
++            seekPercent = -1;
++            if (playback && !playback->isLiveSource() && !playback->isScrubbing() &&
++                playback->getDurationSeconds() > 0.0)
++                playback->seekTo(playback->getDurationSeconds() * (percent / 100.0));
++        }
++        if (!transport || !playback) { transport = 0; return; }
++        const int request = transport;
++        transport = 0;
++        if (request == 1 && playback->isPaused()) {
++            playback->setPaused(false);
++            toast("PLAYBACK", "RESUMED");
++        } else if (request == 2 && !playback->isPaused()) {
++            playback->setPaused(true);
++            toast("PLAYBACK", "PAUSED");
++        }
++    }
++
++    uint32_t poll(bool browserOwnsInput, bool player, uint64_t now, bool modal = false) {
++        hadPress = false;
++        if (browserOwnsInput != wasBrowser) {
++            wasBrowser = browserOwnsInput;
++            if (menuOpen) {
++                menuOpen = false;
++                toast_dismiss();
++            }
++            holdingMenu = false;
++            holdingBrowserOk = false;
++            browserHoldOk = false;
++            waitNeutral = true;
++            previous = 0;
++        }
++        refreshLearn(now);
 +        if (handle <= 0) {
 +            if (now < retryAt) return previous = 0;
 +            int next = scePadOpen(SystemUser, RemotePort, 0, nullptr);
@@ -403,40 +695,190 @@
 +            waitNeutral = true;
 +            return previous = 0;
 +        }
-+        // Only the seven basic button meanings explicitly mapped by SDL.
 +        using namespace evo::PadButtons;
-+        uint32_t buttons = state.buttons & (Up | Down | Left | Right | Cross | Circle | Options);
-+        // SDL names this member index PS5_REMOTE_KEY_OFFSET. These are PS5
-+        // remote codes, NOT DOM keycodes or guessed HDMI wire opcodes.
++        uint32_t basic = state.buttons & (Up | Down | Left | Right | Cross | Circle | Options);
 +        const uint8_t code = state.unknown[3];
++        if (code == 18 || code == 27 || (state.buttons & Options)) sawMenu = true;
++        if (code != 0 && code != 13 && code != 15 && code != 18 && code != 43)
++            bindCode = code;
++        if (!browserOwnsInput) showLearn(code, state.buttons);
 +        if (waitNeutral) {
-+            if (!buttons && !code) waitNeutral = false;
++            if (!basic && !code) waitNeutral = false;
++            trackedButtons = 0;
++            trackedCode = 0;
++            suppressButtons = 0;
++            suppressCode = 0;
++            holdingBrowserOk = false;
 +            return previous = 0;
 +        }
-+        switch (code) {
-+            case 13: buttons |= Cross; break;              // Enter / OK
-+            case 15: case 43: buttons |= Circle; break;    // Back / previous
-+            case 18: case 27: buttons |= Options; break;   // Menu / context menu
-+            // Reuse the player's own action priorities, including skip/next
-+            // prompts. Transport keys do not navigate unrelated menus/IME.
-+            case 20: if (player) buttons |= L1; break;     // Previous track
-+            case 21: if (player) buttons |= R1; break;     // Next track
-+            case 23: if (player) buttons |= Left; break;   // Rewind
-+            case 24: if (player) buttons |= Right; break;  // Fast forward
-+            case 25: if (player) buttons |= Circle; break; // Stop via native Back
-+            case 45: if (player) buttons |= Cross; break;  // Play/pause
-+            // Dedicated Play/Pause are not toggles. Leave them unbound rather
-+            // than reverse their intent by fabricating a Cross press.
-+            default: break;
++        if (suppressButtons) {
++            if (basic & suppressButtons) basic &= ~suppressButtons;
++            else suppressButtons = 0;
 +        }
-+        return previous = buttons;
++        uint8_t activeCode = code;
++        if (suppressCode) {
++            if (code == suppressCode) activeCode = 0;
++            else suppressCode = 0;
++        }
++        const uint8_t prevCode = trackedCode;
++        const bool codeEdge = activeCode != 0 && activeCode != prevCode;
++        hadPress = ((basic & ~trackedButtons) != 0) || codeEdge;
++        trackedButtons = basic;
++        trackedCode = activeCode;
++        uint8_t act = 0, arg = 0, playerOnly = 1;
++        if (activeCode < 46) {
++            act = kKeys[activeCode].act;
++            arg = kKeys[activeCode].arg;
++            playerOnly = kKeys[activeCode].player;
++        }
++        if (saved[activeCode].used) {
++            act = saved[activeCode].act;
++            arg = saved[activeCode].arg;
++            playerOnly = saved[activeCode].player;
++        }
++        if (browserOwnsInput) {
++            // Browser retains D-pad, OK and Back; forward only non-browser
++            // shortcuts (CH+/CH-, Menu, Info, color keys) and detect Hold OK.
++            const bool okHeld = activeCode == 13 || ((basic & Cross) != 0);
++            if (okHeld) {
++                if (!holdingBrowserOk) { holdingBrowserOk = true; browserOkDownAt = now; }
++                else if (now - browserOkDownAt >= 700) {
++                    browserHoldOk = true;
++                    holdingBrowserOk = false;
++                    suppressButtons |= (basic & Cross);
++                    if (activeCode == 13) suppressCode = 13;
++                }
++            } else {
++                holdingBrowserOk = false;
++            }
++            const uint32_t bridgeMask = Options | Triangle | Square | L1 | R1 | L2 | R2 | L3 | TouchPad;
++            uint32_t out = basic & bridgeMask;
++            if (!playerOnly && act != ActPlay && act != ActPause && act != ActSeek &&
++                act != ActChapters && act != ActMenu) {
++                out |= maskFor(act) & bridgeMask;
++            }
++            return previous = out;
++        }
++        if (menuOpen && (!player || modal)) {
++            menuOpen = false;
++            toast_dismiss();
++            suppressButtons = basic;
++            suppressCode = activeCode;
++            return previous = 0;
++        }
++        const bool menuKey = activeCode == 18 || activeCode == 13 || (basic & (Options | Cross));
++        if (player && !modal && menuKey && !menuOpen) {
++            if (!holdingMenu) { holdingMenu = true; menuDownAt = now; }
++            if (now - menuDownAt >= 700) {
++                openMenu();
++                holdingMenu = false;
++                menuDownAt = now;
++            }
++        } else if (!menuKey) {
++            holdingMenu = false;
++        }
++        if (player && !modal && act == ActMenu && codeEdge) openMenu();
++        if (menuOpen) return menuFrame(activeCode, basic);
++        if (!playerOnly || player) {
++            if (act == ActPlay) { if (codeEdge) transport = 1; }
++            else if (act == ActPause) { if (codeEdge) transport = 2; }
++            else if (act == ActSeek) { if (codeEdge) seekPercent = arg; }
++            else if (act == ActChapters) { if (codeEdge) openChapters = true; }
++            else basic |= maskFor(act);
++        }
++        return previous = basic;
 +    }
 +};
++
++const NuvioTvRemote::Key NuvioTvRemote::kKeys[46] = {
++    {0, 0, 0}, /* none unknown */
++    {18, 1, 10}, /* 1 sourced */
++    {18, 1, 20}, /* 2 sourced */
++    {18, 1, 30}, /* 3 sourced */
++    {18, 1, 40}, /* 4 sourced */
++    {18, 1, 50}, /* 5 sourced */
++    {18, 1, 60}, /* 6 sourced */
++    {18, 1, 70}, /* 7 sourced */
++    {18, 1, 80}, /* 8 sourced */
++    {18, 1, 90}, /* 9 sourced */
++    {18, 1, 0}, /* 0 sourced */
++    {0, 0, 0}, /* 11 sourced */
++    {0, 0, 0}, /* 12 sourced */
++    {1, 0, 0}, /* return sourced */
++    {0, 0, 0}, /* unknown-14 unknown */
++    {2, 0, 0}, /* back sourced */
++    {0, 0, 0}, /* unknown-16 unknown */
++    {0, 0, 0}, /* unknown-17 unknown */
++    {3, 0, 0}, /* menu sourced */
++    {0, 0, 0}, /* unknown-19 unknown */
++    {8, 0, 0}, /* previous sourced */
++    {9, 0, 0}, /* next sourced */
++    {16, 1, 0}, /* play sourced */
++    {4, 1, 0}, /* rewind sourced */
++    {5, 1, 0}, /* fast-forward sourced */
++    {2, 1, 0}, /* stop sourced */
++    {17, 1, 0}, /* pause sourced */
++    {3, 0, 0}, /* context-menu sourced */
++    {0, 0, 0}, /* unknown-28 unknown */
++    {0, 0, 0}, /* unknown-29 unknown */
++    {7, 1, 0}, /* subtitle sourced */
++    {11, 1, 0}, /* audio sourced */
++    {0, 0, 0}, /* camera sourced */
++    {13, 0, 0}, /* display sourced */
++    {0, 0, 0}, /* unknown-34 unknown */
++    {0, 0, 0}, /* unknown-35 unknown */
++    {21, 1, 0}, /* blue sourced */
++    {11, 0, 0}, /* red sourced */
++    {10, 0, 0}, /* green sourced */
++    {12, 0, 0}, /* yellow sourced */
++    {0, 0, 0}, /* period sourced */
++    {9, 0, 0}, /* channel-up sourced */
++    {8, 0, 0}, /* channel-down sourced */
++    {2, 0, 0}, /* prev sourced */
++    {21, 1, 0}, /* guide sourced */
++    {1, 1, 0}, /* play-pause sourced */
++};
++
++const NuvioTvRemote::Item NuvioTvRemote::kMenu[9] = {
++    {7, "Subtitles"},
++    {11, "Audio"},
++    {12, "Skip or view"},
++    {9, "Next"},
++    {8, "Previous"},
++    {21, "Chapters"},
++    {13, "Media info"},
++    {10, "Subtitle earlier"},
++    {15, "Subtitle later"},
++};
++const NuvioTvRemote::Name NuvioTvRemote::kNames[] = {
++    {"none", 0, 0, 0},
++    {"ok", 1, 0, 0},
++    {"back", 2, 0, 0},
++    {"menu", 3, 0, 0},
++    {"subtitles", 7, 0, 1},
++    {"audio", 11, 0, 0},
++    {"skip", 12, 0, 0},
++    {"next", 9, 0, 0},
++    {"previous", 8, 0, 0},
++    {"chapters", 21, 0, 1},
++    {"info", 13, 0, 0},
++    {"play", 16, 0, 1},
++    {"pause", 17, 0, 1},
++    {"rewind", 4, 0, 1},
++    {"forward", 5, 0, 1},
++    {"earlier", 10, 0, 0},
++    {"later", 15, 0, 1},
++    {"actions", 19, 0, 1},
++};
++const int NuvioTvRemote::kNameCount = sizeof(NuvioTvRemote::kNames) / sizeof(NuvioTvRemote::kNames[0]);
 +static NuvioTvRemote s_nuvioRemote;
++static std::atomic<int> s_nuvioRemoteGlyphs{0};
++extern "C" int nuvio_remote_menu_seen(void) { return s_nuvioRemote.menuSeen() ? 1 : 0; }
++extern "C" int nuvio_remote_glyphs(void) { return s_nuvioRemoteGlyphs.load(std::memory_order_relaxed); }
  
  #ifndef EVO_PLAYER_VERSION
  #define EVO_PLAYER_VERSION "v0.13.5"
-@@ -224,8 +348,9 @@
+@@ -224,8 +783,9 @@
  }
  
  static void EnsureDataDirectories() {
@@ -448,7 +890,7 @@
  }
  
  /*
-@@ -545,6 +670,7 @@
+@@ -545,6 +1105,7 @@
      if (m_shutdownDone)
          return;
      m_shutdownDone = true;
@@ -456,7 +898,7 @@
  
      m_running = false;
  
-@@ -616,15 +742,17 @@
+@@ -616,15 +1177,17 @@
   * the page.
   */
  PlaybackSource g_web_src;
@@ -475,7 +917,7 @@
      g_web_done = true;
      return nullptr;
  }
-@@ -731,12 +859,17 @@
+@@ -731,12 +1294,17 @@
  
      if (phase == 0) {
          char url[2048], title[256];
@@ -494,7 +936,7 @@
          g_web_done = false;
          g_web_ok = false;
          pthread_attr_t attr;
-@@ -754,6 +887,7 @@
+@@ -754,6 +1322,7 @@
          if (!g_web_done)
              return;
          pthread_join(g_web_thread, nullptr);
@@ -502,7 +944,7 @@
          EVO_LOGI("web", "startPlaybackSource -> %s", g_web_ok ? "ok" : "failed");
          evo_boot_log_flush();
          if (!g_web_ok) {
-@@ -773,17 +907,29 @@
+@@ -773,17 +1342,29 @@
          web_report("", 0.0);
      } else {
          IPlaybackController* pb = app.getPlaybackController();
@@ -533,7 +975,7 @@
              web_report("/Stopped", g_web_rep.lastPos);
              g_web_rep.on = false;
              evo_webui_playback_ended(seen_active ? 1 : 0);
-@@ -1179,6 +1325,7 @@
+@@ -1179,6 +1760,7 @@
              }
              if (++m_softCloseFrames > 150) {     /* ~2.5 s of presented frames */
                  evo_agc_runtime_wait_idle(500);
@@ -541,7 +983,16 @@
                  m_softClosed = true;
                  evo_boot_log("soft close: parked - GPU idle, display latched, "
                               "safe to close from the switcher");
-@@ -1250,7 +1397,7 @@
+@@ -1191,7 +1773,7 @@
+                      * LoadExec "exit" did not: it left the old image mounted, and an
+                      * updated .ffpfsc was never picked up on the next launch (#120).
+                      * Both return only if refused; then we stay parked. */
+-                    const int appId = sceSystemServiceGetAppId("PPSA99039");
++                    const int appId = sceSystemServiceGetAppId("PPSA99996");
+                     if (appId > 0)
+                         sceSystemServiceKillApp(appId, -1, 0, 0);
+                     const int refused = sceSystemServiceLoadExec("exit", nullptr);
+@@ -1250,7 +1832,7 @@
                  if (s_upd_t0.tv_sec == 0) s_upd_t0 = t;
                  if (t.tv_sec - s_upd_t0.tv_sec >= 8) {
                      s_upd_checked = true;
@@ -550,7 +1001,7 @@
                  }
              }
              /* A small card at the side, not a screen: it stays until the user
-@@ -1291,7 +1438,19 @@
+@@ -1291,7 +1873,23 @@
              }
          }
          evo_usb_remote_poll();
@@ -564,24 +1015,48 @@
 +                nuvio_opened = true;
 +        }
          evo_webui_pump();   /* #101: the system browser, when a web UI is open */
++        if (evo_webui_take_update_exit()) {
++            evo_webui_shutdown();
++            requestCloseAndExit();
++        }
 +        if (evo_webui_take_settings_requested() && m_screenManager) {
 +            m_screenManager->navigateTo(ScreenId::Settings);
 +        }
          webui_playback_pump();
  
          /* Non-blocking: wakes the log writer thread. This was a blocking
-@@ -1384,7 +1543,24 @@
+@@ -1384,7 +1982,44 @@
          uint32_t held = 0;
          bool hasInput = false;
  
 -        if (m_padHandle >= 0 && scePadReadState(m_padHandle, &padData) == 0) {
 +        // Read the remote independently, even without a DualSense handle.
 +        const uint32_t previousRemote = s_nuvioRemote.buttons();
-+        const uint32_t remoteButtons = s_nuvioRemote.poll(evo_webui_active(),
-+            !evo_keyboard_is_open() && m_screenManager &&
-+                m_screenManager->getCurrentScreenId() == ScreenId::Player,
-+            static_cast<uint64_t>(now_ms()));
++        const bool webuiActive = evo_webui_active();
++        const bool playerScreen = !evo_keyboard_is_open() && m_screenManager &&
++            m_screenManager->getCurrentScreenId() == ScreenId::Player;
++        const bool stillWatching = playerScreen &&
++            static_cast<PlayerScreen*>(m_screenManager->getCurrentScreen())->isStillWatching();
++        const uint32_t remoteButtons = s_nuvioRemote.poll(webuiActive,
++            playerScreen, static_cast<uint64_t>(now_ms()), stillWatching);
++        const bool remoteBrowserHoldOk = webuiActive && s_nuvioRemote.consumeBrowserHoldOk();
++        s_nuvioRemote.applyPlayer(playerScreen && !stillWatching);
 +        const bool controllerRead = m_padHandle >= 0 && scePadReadState(m_padHandle, &padData) == 0;
++        static uint32_t lastController = 0;
++        static uint64_t glyphBlock = 0;
++        static bool remoteGlyphs = false;
++        const uint64_t glyphNow = static_cast<uint64_t>(now_ms());
++        const uint32_t controllerNow = controllerRead ? padData.buttons : 0;
++        const bool controllerEdge = (controllerNow & ~lastController) != 0;
++        lastController = controllerNow;
++        const bool remoteEdge = s_nuvioRemote.pressed();
++        if (!(controllerEdge && remoteEdge) && glyphNow >= glyphBlock) {
++            if (remoteEdge) { remoteGlyphs = true; glyphBlock = glyphNow + 200; }
++            else if (controllerEdge) { remoteGlyphs = false; glyphBlock = glyphNow + 200; }
++        }
++        s_nuvioRemoteGlyphs.store(remoteGlyphs ? 1 : 0, std::memory_order_relaxed);
++        hui::ui::set_remote_glyphs(remoteGlyphs);
++        hui::ui::set_remote_menu_seen(s_nuvioRemote.menuSeen());
 +        if (!controllerRead) {
 +            // Failed reads may partially fill the struct. Neutralize every
 +            // non-button input: zero sticks would synthesize Up/Left forever.
@@ -592,11 +1067,11 @@
 +        // Merge before EVO computes edges/repeats, not by a second dispatch.
 +        // Same-button overlap stays held until BOTH devices release it.
 +        padData.buttons |= remoteButtons;
-+        if (controllerRead || remoteButtons || previousRemote) {
++        if (controllerRead || remoteButtons || previousRemote || remoteBrowserHoldOk) {
              /*
               * Synthetic presses from the dev remote (`key <button>`), OR'd in
               * before anything reads the mask so they are indistinguishable
-@@ -1419,29 +1595,21 @@
+@@ -1419,29 +2054,21 @@
              m_rightStickX = (std::abs(rawRx) > kStickDeadzone) ? rawRx : 0.0f;
              m_rightStickY = (std::abs(rawRy) > kStickDeadzone) ? rawRy : 0.0f;
  
@@ -641,7 +1116,7 @@
  
              // Synthesize directional repeat events into pressed mask
              if (evo_input_fired(&evo_pad_state, EVO_ACT_UP))    pressed |= PadButtons::Up;
-@@ -1532,7 +1700,7 @@
+@@ -1532,7 +2159,7 @@
                  r3IsChapters = true;
              /* #227: on the keyboard's PHONE LINK OFF card, R3 is Set port. */
              const bool r3ToKeyboard = (pressed & PadButtons::R3) && evo_keyboard_wants_r3();
@@ -650,7 +1125,7 @@
                  EVO_LOGI("screenshot", "stick click pressed=%#010x", pressed);
                  evo_boot_log_flush();
                  std::string shotPath;
-@@ -1576,7 +1744,34 @@
+@@ -1576,7 +2203,36 @@
              }
  
              if (evo_webui_active()) {
@@ -680,13 +1155,15 @@
 +                    evo_input_fired(&browserSticks, EVO_ACT_LEFT) ? 4 : 0;
 +                evo_webui_controller(pressed & PadButtons::Options,
 +                                     pressed & PadButtons::Triangle, direction,
-+                                     pressed & PadButtons::R2 ? 2 : (pressed & PadButtons::L3 ? 1 :
++                                     remoteBrowserHoldOk ? 8 :
++                                     (pressed & PadButtons::Square ? 7 :
++                                     (pressed & PadButtons::R2 ? 2 : (pressed & PadButtons::L3 ? 1 :
 +                                     (pressed & PadButtons::L1 ? 3 : (pressed & PadButtons::R1 ? 4 :
-+                                     (pressed & PadButtons::L2 ? 5 : (pressed & PadButtons::TouchPad ? 6 : 0))))));
++                                     (pressed & PadButtons::L2 ? 5 : (pressed & PadButtons::TouchPad ? 6 : 0))))))));
              } else if (evo_keyboard_is_open()) {
                  evo_keyboard_update();
                  if (pressed) {
-@@ -1622,6 +1817,9 @@
+@@ -1622,6 +2278,9 @@
  
          // 3. Determine if graphics needs to render/present
          bool isPlayer = (m_screenManager->getCurrentScreenId() == ScreenId::Player);
@@ -696,7 +1173,7 @@
          bool isSurround = (m_screenManager->getCurrentScreenId() == ScreenId::SurroundTest);
  
          static bool s_was_player = false;
-@@ -1734,7 +1932,7 @@
+@@ -1734,7 +2393,7 @@
           * page or a bundle refresh landing between two button presses would
           * not be drawn until the next press.
           */
@@ -705,7 +1182,7 @@
                         evo_rmlui_needs_frame() ||
                         evo_rmlui_provider_needs_frame() || (jb_repaint > 0);
          if (jb_repaint > 0) jb_repaint--;
-@@ -1961,7 +2159,14 @@
+@@ -1961,7 +2620,14 @@
                      evo_bt("frame %d: screenManager render begin", frame);
                      evo_boot_log_flush();
                  }
@@ -739,7 +1216,7 @@
  }
  
  #include <cstdio>
-@@ -377,7 +381,36 @@
+@@ -377,7 +381,37 @@
  
  } // namespace
  
@@ -763,7 +1240,8 @@
 +        (ended || (!pb_prebuffer_hold && !readerStalled()));
 +    double position = playback ? playback->getPositionSeconds() : 0.0;
 +    const double duration = playback ? playback->getDurationSeconds() : 0.0;
-+    if (ended && position >= duration - 2.0) position = duration;
++    if ((ended && position >= duration - 2.0) ||
++        (evo_pb_is_finished() && duration > 0.0 && position >= duration - 15.0)) position = duration;
 +    return evo_webui_next_episode(position, duration, NowMs(),
 +        playback && !playback->isPaused() && !evo_pb_is_paused(), visible, action);
 +}
@@ -776,7 +1254,7 @@
      if (m_osdVisibilityAlpha > 0 || m_showStatsForNerds || g_skip.shown >= 0) {
          return true;
      }
-@@ -415,6 +448,15 @@
+@@ -415,6 +449,17 @@
  }
  
  void PlayerScreen::onExit() {
@@ -787,12 +1265,14 @@
 +    m_nuvioClock[0] = 0;
 +    m_nuvioRecommendation.clear();
 +    m_nuvioEndSuggestionSince = 0;
++    m_nuvioEndSuggestionHoldUntil = 0;
++    m_nuvioEndSuggestionKind = 0;
 +    m_nuvioWaitSince = 0;
 +    m_nuvioWaitReports = 0;
      StatefulScreen::onExit();
  }
  
-@@ -431,6 +473,14 @@
+@@ -431,6 +476,14 @@
      // Scrub hold update
      playback->updateScrubHold(held);
  
@@ -807,14 +1287,14 @@
      if (pressed & PadButtons::Cross) {
          uint64_t now = NowMs();
          if (now - m_lastPlayPauseToggleMs >= 150) {
-@@ -442,6 +492,14 @@
+@@ -442,6 +495,14 @@
          return true;
      }
      if (pressed & PadButtons::Circle) {
 +        // Nuvio Back stops the native session; the existing bridge reopens it.
 +        // Native-only playback retains confirmation and the other overlays.
 +        if (!evo_webui_native_requested()) {
-+            if (m_nextEpisodeState || m_playbackEnded || m_nuvioView.recommendation) evo_webui_return_to_nuvio();
++            if (nextEpisodeCardVisible(NowMs()) || m_playbackEnded || m_nuvioView.recommendation) evo_webui_return_to_nuvio();
 +            playback->stopPlayback();
 +            if (screenMgr) screenMgr->returnFromPlayback();
 +            return true;
@@ -822,7 +1302,7 @@
          // Stop playback confirmation prompt
          if (screenMgr) {
              screenMgr->navigateTo(ScreenId::ExitConfirm);
-@@ -460,6 +518,11 @@
+@@ -460,6 +521,18 @@
          return true;
      }
      if (pressed & PadButtons::Triangle) {
@@ -831,14 +1311,21 @@
 +            updateNuvioPresentation(NowMs());
 +            return true;
 +        }
++        double target;
++        if (!playback->isLiveSource() && skipInterval(&target, true)) {
++            evo_boot_log("skip Triangle: action=segment position=%.3f target=%.3f",
++                playback->getPositionSeconds(), target);
++            playback->seekTo(target);
++            return true;
++        }
          /* While the skip button is up (or just after an automatic skip), Triangle is that button. */
          if (skip_press(playback, playback->getSource(), NowMs())) return true;
          /* Aspect ratio, as it has always been on this screen. */
-@@ -474,10 +537,35 @@
+@@ -474,10 +547,35 @@
          (pressed & (PadButtons::L1 | PadButtons::R1 | PadButtons::Left | PadButtons::Right)))
          return true;
      if (pressed & PadButtons::L1) {
-+        if (m_nextEpisodeState) { nextEpisode(2); m_nextEpisodeState = 0; return true; }
++        if (nextEpisodeCardVisible(NowMs())) { nextEpisode(2); m_nextEpisodeState = 0; return true; }
 +        if (m_nuvioView.recommendation) {
 +            evo_webui_presentation_action(2);
 +            updateNuvioPresentation(NowMs());
@@ -855,7 +1342,7 @@
 +            playback->seekTo(target);
 +            return true;
 +        }
-+        if (m_nextEpisodeState && nextEpisode(1) == -2) {
++        if (nextEpisodeCardVisible(NowMs()) && nextEpisode(1) == -2) {
 +            playback->stopPlayback();
 +            if (screenMgr) screenMgr->returnFromPlayback();
 +            return true;
@@ -870,7 +1357,7 @@
          playback->jumpChapter(1);
          return true;
      }
-@@ -576,8 +664,7 @@
+@@ -576,8 +674,7 @@
      }
      std::snprintf(prospero_subtitle_external_label, sizeof prospero_subtitle_external_label,
                    "%s", label.c_str());
@@ -880,7 +1367,7 @@
      evo_osubs_set_active(idx);
      evo_osubs_remember(path, label.c_str());
      char msg[96];
-@@ -612,7 +699,7 @@
+@@ -612,7 +709,7 @@
      uint64_t now = NowMs();
  
      /* #219: the skip button, or the automatic skip, for any file with intro / credits marks. */
@@ -889,7 +1376,7 @@
  
      /* "Up next": only for a media-server item with a timeline. */
      {
-@@ -641,7 +728,24 @@
+@@ -641,7 +738,24 @@
       * stays set for as long as the finished file is open, so the OSD stays up
       * until something actually changes (a seek back clears it).
       */
@@ -914,7 +1401,7 @@
  
      /*
       * Ask the playback engine whether it is paused, not the state machine.
-@@ -664,16 +768,16 @@
+@@ -664,16 +778,16 @@
      /* Say so once when the server stops the picture, and once when it is back.
       * Raised here rather than in the reader, which stalls long before anyone
       * can see it: the read-ahead keeps playing for half a minute. */
@@ -937,7 +1424,15 @@
                               (!video_frame_loaded || g_pp_pb.seek_discarding ||
                                pb_prebuffer_hold || stalled);
      if (isBuffering) {
-@@ -885,6 +989,11 @@
+@@ -682,6 +796,7 @@
+ 
+     bool wantsControls = playback->isMusicMode() || ended ||
+                          ((now - m_controlsLastUsedMs < 3500) || reallyPaused || m_showStatsForNerds) ||
++                         (m_nuvioEndSuggestionKind != 0 && now < m_nuvioEndSuggestionHoldUntil) ||
+                          playback->isScrubbing() || isBuffering;
+ 
+     if (playback->isScrubbing()) {
+@@ -885,6 +1000,11 @@
                                              sizeof(secondarySubText));
      }
  
@@ -949,7 +1444,7 @@
      if (m_osdVisibilityAlpha > 0 && evo_rmlui_is_initialized()) {
          std::string titleStr, metaStr;
          /*
-@@ -908,7 +1017,9 @@
+@@ -908,7 +1028,9 @@
           * This overrides whatever the branches above chose: while the hold is
           * up, nothing else about the stream is the useful thing to show.
           */
@@ -960,7 +1455,16 @@
              metaStr = "WAITING FOR THE SERVER...";
          else if (pb_prebuffer_hold)
              metaStr = "BUFFERING...";
-@@ -1156,7 +1267,12 @@
+@@ -1095,7 +1217,7 @@
+         p.percentage = playback->getPercentage();
+         p.paused = playback->isPaused() ? 1 : 0;
+         p.scrub_active = playback->isScrubbing() ? 1 : 0;
+-        p.loading = (!playback->isMusicMode() &&
++        p.loading = (!evo_pb_is_finished() && !playback->isMusicMode() &&
+                      (!video_frame_loaded || g_pp_pb.seek_discarding)) ? 1 : 0;
+         p.scrub_target = playback->getScrubTargetSeconds();
+         /* Scrub preview: ask the worker for the frame under the cursor and hand
+@@ -1156,7 +1278,12 @@
          p.subtitle2_color = prospero_secondary_color;
          p.subtitle_style = prospero_subtitle_style;
          p.chrome_hidden = 0;
@@ -974,7 +1478,7 @@
          p.fps = perf_render_fps;
          p.debug_overlay = evo_fps_counter_enabled();
          p.music_mode = playback->isMusicMode() ? 1 : 0;
-@@ -1205,12 +1321,13 @@
+@@ -1205,12 +1332,13 @@
              p.ends_at = endsAtBuf;
          }
  
@@ -989,7 +1493,7 @@
                 evo_rmlui_is_initialized()) {
          evo_playback_osd_params_t p;
          std::memset(&p, 0, sizeof(p));
-@@ -1232,14 +1349,100 @@
+@@ -1232,14 +1360,124 @@
          p.subtitle2_color = prospero_secondary_color;
          p.subtitle_style = prospero_subtitle_style;
          p.chrome_hidden = 1;
@@ -1010,6 +1514,14 @@
      }
  }
  
++bool PlayerScreen::nextEpisodeCardVisible(uint64_t now) const
++{
++    if (!m_nextEpisodeState || m_nextEpisodeState >= 1000) return false;
++    if (!evo_webui_presentation()->active) return true;
++    return m_osdVisibilityAlpha > 0 &&
++        !(m_nuvioEndSuggestionSince && now - m_nuvioEndSuggestionSince >= 10000);
++}
++
 +void PlayerScreen::updateNuvioPresentation(uint64_t now)
 +{
 +    auto playback = Application::getInstance().getPlaybackController();
@@ -1043,10 +1555,14 @@
 +        m_nuvioWaitSince = 0;
 +        m_nuvioWaitReports = 0;
 +    }
-+    m_nuvioView = evo_webui_presentation_update(playback->getPositionSeconds(),
-+        playback->getDurationSeconds(), now, ready || m_playbackEnded, paused,
++    double position = playback->getPositionSeconds();
++    const double duration = playback->getDurationSeconds();
++    if (m_playbackEnded && duration > 0.0 && position >= duration - 15.0)
++        position = duration;
++    m_nuvioView = evo_webui_presentation_update(position,
++        duration, now, ready || m_playbackEnded, paused,
 +        m_showStatsForNerds || m_nextEpisodeState != 0, m_playbackEnded);
-+    evo_webui_presentation_clock(playback->getPositionSeconds(), playback->getDurationSeconds(),
++    evo_webui_presentation_clock(position, duration,
 +        m_nuvioClock, sizeof m_nuvioClock);
 +    m_nuvioRecommendation.clear();
 +    if (m_nuvioView.recommendation) {
@@ -1056,6 +1572,18 @@
 +    if (m_osdVisibilityAlpha <= 0 ||
 +        (m_nuvioEndSuggestionSince && now - m_nuvioEndSuggestionSince >= 10000))
 +        m_nuvioView.recommendation = 0;
++    // Wake controls once when a next-episode or post-play recommendation card
++    // first activates during hands-off playback, holding for up to 10 seconds
++    // so fillNuvioPresentation() does not hide it behind chrome_hidden.
++    const int suggestionKind = (m_nextEpisodeState != 0 && m_nextEpisodeState < 1000) ? 1 :
++        !m_nuvioRecommendation.empty() ? 2 : 0;
++    if (suggestionKind != 0 && suggestionKind != m_nuvioEndSuggestionKind) {
++        m_controlsLastUsedMs = now;
++        m_nuvioEndSuggestionHoldUntil = now + 10000;
++    } else if (suggestionKind == 0) {
++        m_nuvioEndSuggestionHoldUntil = 0;
++    }
++    m_nuvioEndSuggestionKind = suggestionKind;
 +}
 +
 +void PlayerScreen::fillNuvioPresentation(evo_playback_osd_params_t &p)
@@ -1363,19 +1891,37 @@
      }
  
      m_playbackFsm.postEvent(PlaybackEvent::Play);
-@@ -1930,9 +1974,8 @@
+@@ -1930,18 +1974,20 @@
  void PlaybackController::seekTo(double targetSeconds) {
      if (!isActive() || targetSeconds < 0.0) return;
  
 -    m_resumeBaseOffset = targetSeconds;
 -    resume_base_offset_seconds = targetSeconds;
 -
+-    int64_t targetUs = static_cast<int64_t>(targetSeconds * 1000000.0);
 +    // The demuxer publishes the base only after a successful seek.
 +    // A refused request or worker timeout must retain the measured position.
-     int64_t targetUs = static_cast<int64_t>(targetSeconds * 1000000.0);
++    // An accepted in-place seek resumes the engine (restore_paused=0), so keep
++    // the playback FSM aligned with Playing; a refused seek while paused must
++    // leave the clock paused. prospero_request_inplace_seek arms seek_discarding
++    // with the clamped target before publishing prospero_seek_pending.
++    const bool wasPaused = isPaused();
      if (!prospero_request_inplace_seek(targetSeconds, 0)) {
-         /* Refused: nothing will run the seek, so nothing would ever restart the
-@@ -2214,6 +2257,8 @@
+-        /* Refused: nothing will run the seek, so nothing would ever restart the
+-         * clock a scrub paused. Carry on playing where we are instead. */
+-        evo_boot_log("seek: request to %.1fs refused - resuming", targetSeconds);
+-        pp_playback_resume(&g_pp_pb);
++        evo_boot_log("seek: request to %.1fs refused - %s", targetSeconds,
++            wasPaused ? "staying paused" : "resuming");
++        if (!wasPaused) pp_playback_resume(&g_pp_pb);
+         return;
+     }
+-    pp_playback_notify_seek_begin(&g_pp_pb, targetUs);
++    if (wasPaused) m_playbackFsm.postEvent(PlaybackEvent::Play);
+ }
+ 
+ void PlaybackController::jumpChapter(int direction) {
+@@ -2214,6 +2260,8 @@
      std::string path = m_currentFilePath;
      double resumeAt = getPositionSeconds();
      bool wasPaused = isPaused();
@@ -1384,7 +1930,7 @@
  
      /* The whole source, not just its URL: reopening through startPlayback(path)
       * builds a bare-URL source, so a provider stream lost its title, identity and
-@@ -2233,6 +2278,7 @@
+@@ -2233,6 +2281,7 @@
      }
  
      if (!startPlaybackSource(savedSource, resumeAt)) {
@@ -1392,7 +1938,7 @@
          m_requestedAudioStream = -1;
          prospero_subtitle_requested_stream = -2;
          return false;
-@@ -2247,6 +2293,8 @@
+@@ -2247,6 +2296,8 @@
      prospero_subtitle_requested_stream = -2;
  
      if (wasPaused) setPaused(true);
@@ -1554,7 +2100,7 @@
  static inline void evo_webui_playback_ended(int played) { (void)played; }
  
  #endif
-@@ -88,3 +104,28 @@
+@@ -88,3 +104,37 @@
  #endif
  
  #endif /* EVO_WEBUI_H */
@@ -1583,6 +2129,15 @@
 +extern "C"
 +#endif
 +void evo_webui_import_subtitles(char *key, size_t cap);
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++void evo_webui_update_set_blocked(int blocked);
++int evo_webui_take_update_exit(void);
++#ifdef __cplusplus
++}
++#endif
 --- a/projects/evoplayer/media/include/evo_audio_out.h
 +++ b/projects/evoplayer/media/include/evo_audio_out.h
 @@ -107,6 +107,9 @@
@@ -1605,6 +2160,14 @@
  int    evo_pb_is_eof(void);           /* was: video_decode_done              */
  int    evo_pb_decode_fatal(void);     /* sustained decoder failure — abort   */
  void   evo_pb_reset_decode_fatal(void); /* clear fatal flag + streak (re-open) */
+@@ -54,6 +55,7 @@
+ /* Audio delay / lip-sync compensation (#170). Positive = sound heard later. */
+ void evo_av_set_audio_delay_ms(int delay_ms);
+ int  evo_av_get_audio_delay_ms(void);
++double evo_av_audio_pts_offset_sec(void);
+ 
+ /* ---- the video thread (spawned / joined by start/stop_video_playback,
+  *      mirroring how main.c drives evo_demux's thread) ---- */
 --- a/projects/evoplayer/media/src/evo_audio_out.c
 +++ b/projects/evoplayer/media/src/evo_audio_out.c
 @@ -75,6 +75,40 @@
@@ -1706,12 +2269,15 @@
              }
              /*
               * The 45 ms lead assumes a frame is shorter than that (24 fps and up).
-@@ -278,10 +304,10 @@
+@@ -277,11 +303,12 @@
+                     lead_max = (1.0 / fps) + EVO_AV_AUDIO_LEAD_MAX_SEC;
              }
              if (video_rel >= EVO_AV_SYNC_SETTLE_SEC &&
-                 audio_clock_seconds + (double)evo_av_get_audio_delay_ms() / 1000.0 > video_rel + lead_max &&
+-                audio_clock_seconds + (double)evo_av_get_audio_delay_ms() / 1000.0 > video_rel + lead_max &&
 -                video_stuck_iters < 125) {
 -                video_stuck_iters++;
++                audio_clock_seconds + evo_av_audio_pts_offset_sec() +
++                (double)evo_av_get_audio_delay_ms() / 1000.0 > video_rel + lead_max &&
 +                (*video_stuck_iters) < 125) {
 +                (*video_stuck_iters)++;
                  usleep(2000);
@@ -1720,7 +2286,7 @@
              }
              if (evo_pt_is_active()) {
                  static uint8_t pt_grain_buf[16384];
-@@ -316,10 +342,22 @@
+@@ -316,10 +343,22 @@
              }
          } else {
              /* Reset throttle tracker while paused or inactive so resume starts clean */
@@ -1745,7 +2311,7 @@
      }
      return NULL;
  }
-@@ -415,7 +453,7 @@
+@@ -415,7 +454,7 @@
           * iteration, which also stopped the compiler vectorising it. Copy in
           * runs instead and check the flag once per run.
           */
@@ -1754,7 +2320,7 @@
              int run = converted - index;
              const int space = AUDIO_BLOCK_SAMPLES - audio_accum_pos;
              if (run > space)
-@@ -431,14 +469,14 @@
+@@ -431,14 +470,14 @@
  
              if (audio_accum_pos >= AUDIO_BLOCK_SAMPLES) {
                  while (
@@ -1771,7 +2337,7 @@
                      break;
                  }
  
-@@ -458,11 +496,7 @@
+@@ -458,11 +497,7 @@
   * with room to spare and matches the capacity the reference PoC uses. */
  static int16_t g_adec_pcm[32 * 1024];
  
@@ -1784,7 +2350,7 @@
          /*
           * pb_prebuffer_hold parks audio alongside video at open. It has to be
           * both or neither: audio is the master clock, so letting it run while
-@@ -472,13 +506,14 @@
+@@ -472,13 +507,14 @@
          if (player_paused || pb_prebuffer_hold || pb_scrub_hold || screen != 2) {
              /* Parked - see the note on the video decode thread. */
              usleep(5000);
@@ -1803,17 +2369,22 @@
          AVPacket *pkt = packet_queue_pop(&audio_packet_queue);
          if (pkt && audio_seek_discard_until >= 0.0) {
              /*
-@@ -491,7 +526,8 @@
+@@ -491,9 +527,11 @@
               * first kept packet primes it exactly as a fresh open would.
               * A packet with no PTS clears the gate rather than being dropped.
               */
 -            double pkt_seconds = -1.0;
-+            const int has_pts = pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0;
+-            if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0)
+-                pkt_seconds = (double)pkt->pts *
++            const int64_t pkt_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
++            const int has_pts = pkt_ts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0;
 +            double pkt_seconds = 0.0;
-             if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0)
-                 pkt_seconds = (double)pkt->pts *
++            if (has_pts)
++                pkt_seconds = (double)pkt_ts *
                      av_q2d(play_fmt->streams[audio_stream_index]->time_base);
-@@ -513,12 +549,12 @@
+ 
+             /*
+@@ -513,12 +551,12 @@
                  s_dropped = 0;
              }
  
@@ -1828,7 +2399,7 @@
                  }
                  s_dropped = 0;
                  s_last_discard_target = -1.0;
-@@ -527,7 +563,7 @@
+@@ -527,7 +565,7 @@
                  if (s_dropped < 2000) {
                      s_dropped++;
                      av_packet_free(&pkt);
@@ -1837,7 +2408,7 @@
                  }
                  s_dropped = 0;
                  s_last_discard_target = -1.0;
-@@ -545,14 +581,15 @@
+@@ -545,16 +583,18 @@
                      : 1000
              );
  
@@ -1851,11 +2422,16 @@
 +            while (audio_decode_thread_running && !atomic_load(&s_audio_seek_hold) && evo_pt_queued_grains() > 64) {
                  usleep(2000);
              }
+-            if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
+-                audio_pts_seconds = (double)pkt->pts *
 +            if (atomic_load(&s_audio_seek_hold)) { av_packet_free(&pkt); return; }
-             if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
-                 audio_pts_seconds = (double)pkt->pts *
++            const int64_t pt_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
++            if (pt_ts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
++                audio_pts_seconds = (double)pt_ts *
                      av_q2d(play_fmt->streams[audio_stream_index]->time_base);
-@@ -565,7 +602,7 @@
+                 if (first_audio_pts_seconds < 0.0) {
+                     first_audio_pts_seconds = audio_pts_seconds;
+@@ -565,7 +605,7 @@
              int ch = (audio_ctx && audio_ctx->ch_layout.nb_channels > 0) ? audio_ctx->ch_layout.nb_channels : 2;
              evo_pt_push_packet(pkt->data, (size_t)pkt->size, sr, ch);
              av_packet_free(&pkt);
@@ -1864,16 +2440,34 @@
          }
  
          /*
-@@ -613,7 +650,7 @@
+@@ -597,8 +637,9 @@
+                     if (af->nb_samples > 0 &&
+                         av_frame_get_buffer(af, 0) == 0) {
+                         memcpy(af->data[0], g_adec_pcm, (size_t)produced);
+-                        if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
+-                            audio_pts_seconds = pkt->pts *
++                        const int64_t adec_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
++                        if (adec_ts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
++                            audio_pts_seconds = (double)adec_ts *
+                                 av_q2d(play_fmt->streams[audio_stream_index]->time_base);
+                             if (first_audio_pts_seconds < 0.0) {
+                                 first_audio_pts_seconds = audio_pts_seconds;
+@@ -613,9 +654,11 @@
          }
  
          if (!handled_natively && avcodec_send_packet(audio_ctx, pkt) == 0) {
 -            while (audio_decode_thread_running && avcodec_receive_frame(audio_ctx, af) == 0) {
+-                if (af->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
+-                    audio_pts_seconds = af->pts * av_q2d(play_fmt->streams[audio_stream_index]->time_base);
 +            while (audio_decode_thread_running && !atomic_load(&s_audio_seek_hold) && avcodec_receive_frame(audio_ctx, af) == 0) {
-                 if (af->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
-                     audio_pts_seconds = af->pts * av_q2d(play_fmt->streams[audio_stream_index]->time_base);
++                int64_t af_ts = (af->pts != AV_NOPTS_VALUE) ? af->pts : af->best_effort_timestamp;
++                if (af_ts == AV_NOPTS_VALUE) af_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
++                if (af_ts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
++                    audio_pts_seconds = (double)af_ts * av_q2d(play_fmt->streams[audio_stream_index]->time_base);
                      if (first_audio_pts_seconds < 0.0) {
-@@ -628,6 +665,17 @@
+                         first_audio_pts_seconds = audio_pts_seconds;
+                         anchor_resume_base();
+@@ -628,6 +671,17 @@
          }
  
          av_packet_free(&pkt);
@@ -1917,7 +2511,42 @@
  
  /* ---------------------------------------------------------------------------
   * TRANSITIONAL: playback-core decode context + flags + the app playback
-@@ -236,6 +246,16 @@
+@@ -148,6 +158,17 @@
+     player_paused = 1;
+     controls_last_used_ms = now_ms();
+ 
++    /* Arm the video seek-discard gate with the clamped target BEFORE exposing
++     * prospero_seek_pending to the demux thread so UI and demux cannot race or
++     * disagree on target_pts_us (which otherwise re-arms seek_discarding past
++     * EOF and re-pauses the presentation clock after the seek completes). */
++    if (g_pp_pb.active && video_stream_index >= 0) {
++        pp_playback_notify_seek_begin(
++            &g_pp_pb,
++            (int64_t)(target_seconds * 1000000.0)
++        );
++    }
++
+     pthread_mutex_lock(
+         &prospero_seek_mutex
+     );
+@@ -199,10 +220,12 @@
+         &prospero_seek_mutex
+     );
+ 
+-    pp_playback_notify_seek_begin(
+-        &g_pp_pb,
+-        (int64_t)(target_seconds * 1000000.0)
+-    );
++    if (g_pp_pb.active && video_stream_index >= 0) {
++        pp_playback_notify_seek_begin(
++            &g_pp_pb,
++            (int64_t)(target_seconds * 1000000.0)
++        );
++    }
+ 
+     /*
+      * Wait for the video decode thread to be out of the decoder before
+@@ -236,6 +259,16 @@
      }
  
      
@@ -1934,7 +2563,21 @@
      /*
       * Clear EOF immediately. This wakes the video and audio decoder
       * loops while the seek and queue reset are being completed.
-@@ -393,10 +413,7 @@
+@@ -353,6 +386,13 @@
+         if (!(play_fmt->iformat->flags & AVFMT_NOTIMESTAMPS))
+             avformat_flush(play_fmt);
+ 
++        if (g_pp_pb.active && video_stream_index >= 0) {
++            pp_playback_rearm_seek_discard(
++                &g_pp_pb,
++                (int64_t)(target_seconds * 1000000.0)
++            );
++        }
++
+         evo_vdec_flush(g_vdec);   /* video codec + scratch frame/packet (A6) */
+         if (g_adec) {
+             evo_adec_flush(g_adec);
+@@ -393,10 +433,7 @@
           * target is dropped on the audio side too. Both clocks then restart
           * from the target and the picture resumes without waiting for audio.
           */
@@ -1946,7 +2589,7 @@
  
          audio_samples_played = 0;
          audio_samples_decoded = 0;
-@@ -438,6 +455,7 @@
+@@ -438,6 +475,7 @@
      }
  
      prospero_seek_in_progress = 0;
@@ -1954,7 +2597,19 @@
      video_decode_hold = 0;
  
      pp_playback_notify_seek_end(
-@@ -790,7 +808,7 @@
+@@ -772,6 +810,11 @@
+     if (!pb_rebuffer_enabled || !play_fmt || !play_fmt->pb ||
+         video_stream_index < 0 || demux_last_vdts == AV_NOPTS_VALUE)
+         return 1;
++    if (read_result == AVERROR_EOF && play_fmt->pb->error == 0) {
++        const int64_t size = avio_size(play_fmt->pb);
++        if (size > 0 && avio_tell(play_fmt->pb) >= size)
++            return 1;
++    }
+     if (read_result == AVERROR_EOF && media_duration_sec > 0.0) {
+         const AVStream *st = play_fmt->streams[video_stream_index];
+         const double at = demux_last_vdts * av_q2d(st->time_base) -
+@@ -790,7 +833,7 @@
      /* Through the parallel reader the player has already said so
       * (PlayerScreen watches the reader); one toast per outage, not two. */
      if (demux_recover_tries == 1 && !pio_open())
@@ -1963,7 +2618,7 @@
      const AVStream *st = play_fmt->streams[video_stream_index];
      char err[64];
      av_strerror(read_result, err, sizeof err);
-@@ -825,7 +843,7 @@
+@@ -825,7 +868,7 @@
          demux_catching_up &= ~1;
          demux_recovering = 0;
          if (!pio_open())
@@ -1972,7 +2627,7 @@
          return 0;
      }
      if (pkt->stream_index == audio_stream_index && (demux_catching_up & 2)) {
-@@ -868,7 +886,43 @@
+@@ -868,7 +911,43 @@
       * mid-playback rebuffer re-arms the hold and needs a fresh one. */
      long long prebuffer_deadline_ms = now_ms() + (long long)pb_prebuffer_max_ms;
  
@@ -2016,7 +2671,7 @@
          /*
           * Process seek requests before checking the paused state.
           */
-@@ -883,11 +937,28 @@
+@@ -883,11 +962,28 @@
           * demux_wait_for_room() bounds it, and it no longer exits on a pause -
           * that dropped the packet in hand, and a lost reference frame smears
           * the picture until the next keyframe. */
@@ -2045,7 +2700,7 @@
  
          if (read_result < 0) {
              if (!demux_read_is_final(read_result)) {
-@@ -898,7 +969,7 @@
+@@ -898,7 +994,7 @@
                  demux_gave_up_told = 1;
                  demux_recovering = 0;
                  evo_boot_log("demux: gave up after %d tries - stream stopped", demux_recover_tries);
@@ -2054,7 +2709,7 @@
              }
              /*
               * Keep the demux thread alive so seeking backward from EOF
-@@ -934,11 +1005,13 @@
+@@ -934,11 +1030,13 @@
               * Do not drop non-keyframes in demux — that freezes for a full GOP
               * (often every 1–2s). Cap queue by waiting only.
               */
@@ -2068,7 +2723,7 @@
  
              /* A seek arrived while waiting: this packet is from before it, and
               * the seek clears the queues anyway. Drop it; the loop top seeks. */
-@@ -957,10 +1030,12 @@
+@@ -957,10 +1055,12 @@
              pkt->stream_index ==
              audio_stream_index
          ) {
@@ -2083,31 +2738,60 @@
                  demux_thread_running &&
 --- a/projects/evoplayer/media/src/evo_playback.c
 +++ b/projects/evoplayer/media/src/evo_playback.c
-@@ -87,6 +87,7 @@
+@@ -87,6 +87,8 @@
   * a seek is the common trigger (#57). */
  int    g_pb_decode_fatal = 0;
  static int s_vdec_fatal_streak = 0;
 +static volatile int s_video_drained;
++static int s_eof_drained;
  #define EVO_VDEC_FATAL_STREAK_LIMIT 16
  int evo_pb_decode_fatal(void) { return g_pb_decode_fatal; }
  
-@@ -98,6 +99,7 @@
+@@ -98,6 +100,8 @@
  {
      g_pb_decode_fatal   = 0;
      s_vdec_fatal_streak = 0;
 +    s_video_drained = 0;
++    s_eof_drained = 0;
  }
  
  #ifdef EVO_APP_MODULE
-@@ -487,6 +489,7 @@
+@@ -224,6 +228,16 @@
+     return s_audio_delay_ms;
+ }
+ 
++double evo_av_audio_pts_offset_sec(void)
++{
++    if (first_audio_pts_seconds >= 0.0 && first_video_pts_seconds >= 0.0) {
++        double diff = first_audio_pts_seconds - first_video_pts_seconds;
++        if (diff > -30.0 && diff < 30.0)
++            return diff;
++    }
++    return 0.0;
++}
++
+ int64_t evo_audio_master_media_us(void *user)
+ {
+     (void)user;
+@@ -231,7 +245,8 @@
+         return -1;
+     if (first_video_pts_seconds < 0.0)
+         return -1;
+-    int64_t us = (int64_t)(first_video_pts_seconds * 1000000.0) +
++    double base = first_video_pts_seconds + evo_av_audio_pts_offset_sec();
++    int64_t us = (int64_t)(base * 1000000.0) +
+                  (int64_t)(audio_clock_seconds * 1000000.0) +
+                  ((int64_t)s_audio_delay_ms * 1000);
+     return (us < 0) ? 0 : us;
+@@ -487,6 +502,7 @@
  
  int decode_next_video_frame(void)
  {
-+    if (!video_decode_done) s_video_drained = 0;
++    if (!video_decode_done) { s_video_drained = 0; s_eof_drained = 0; }
      if (!video_decode_ready || player_paused) return 0;
  
      /*
-@@ -510,6 +513,7 @@
+@@ -510,6 +526,7 @@
          if (g_pb_decode_fatal)
              return 0;
          if (recv_ret >= 1) {
@@ -2115,22 +2799,65 @@
              double video_rel = 0.0;
              double audio_rel = 0.0;
              double behind = 0.0;
-@@ -707,6 +711,7 @@
+@@ -555,13 +572,13 @@
+                 video_rel = video_clock_seconds - first_video_pts_seconds;
+             if (video_rel < 0.0)
+                 video_rel = 0.0;
+-            audio_rel = audio_clock_seconds;
++            audio_rel = audio_clock_seconds + evo_av_audio_pts_offset_sec();
+             /* #170: the audio delay moves the target, so video leads (or lags) audio on purpose. */
+             behind = audio_rel + (double)s_audio_delay_ms / 1000.0 - video_rel; /* >0 => video late; <0 => video early */
+ 
+             if (seek_discarding) {
+                 /* no pacing - the frame is about to be thrown away */
+-            } else if (audio_rel > 0.05 &&
++            } else if (audio_clock_seconds > 0.05 &&
+                        video_rel >= EVO_AV_SYNC_SETTLE_SEC) {
+                 /*
+                  * Outside the cold-start window (EVO_AV_SYNC_SETTLE_SEC - see
+@@ -585,7 +602,7 @@
+                     if (sleep_us < 500)
+                         sleep_us = 500;
+                     usleep(sleep_us);
+-                    audio_rel = audio_clock_seconds;
++                    audio_rel = audio_clock_seconds + evo_av_audio_pts_offset_sec();
+                     behind = audio_rel + (double)s_audio_delay_ms / 1000.0 - video_rel;
+                     wait_iters++;
+                     if (audio_rel <= audio_at_wait + 0.0005)
+@@ -696,7 +713,6 @@
+              * so evo_vdec_receive() drains the tail, then stop. s_eof_drained
+              * re-arms as soon as the stream is no longer at EOF (seek/replay).
+              */
+-            static int s_eof_drained = 0;
+             if (!video_decode_done) {
+                 s_eof_drained = 0;
+                 usleep(100);
+@@ -706,6 +722,16 @@
+                 s_eof_drained = 1;
                  evo_vdec_send(g_vdec, NULL, 0, INT64_MIN);
                  continue;
-             }
++            }
 +            s_video_drained = 1;
++            /* A seek targeting at or past the last video frame discards every
++             * remaining frame until EOF. Release seek_discarding once drained
++             * (keeping hold_valid so the held snapshot stays intact) so audio
++             * output unparks, evo_pb_is_finished() becomes true, and the
++             * seeking spinner clears. */
++            if (g_pp_pb.seek_discarding) {
++                g_pp_pb.seek_discarding = 0;
++                g_pp_pb.seek_begin_ms = 0;
+             }
              return 0;
          }
- 
-@@ -778,6 +783,11 @@
+@@ -778,6 +804,12 @@
  int evo_pb_is_active(void)          { return video_decode_ready; }
  int evo_pb_is_paused(void)          { return player_paused; }
  int evo_pb_is_eof(void)            { return video_decode_done; }
 +int evo_pb_is_finished(void) {
 +    return video_decode_done && s_video_drained && !video_video_pending_pkt &&
 +        packet_queue_count(&video_packet_queue) == 0 &&
-+        packet_queue_count(&audio_packet_queue) == 0 && audio_queue_count == 0;
++        (!audio_decode_thread_running || packet_queue_count(&audio_packet_queue) == 0) &&
++        (!audio_thread_running || audio_queue_count == 0);
 +}
  double evo_pb_position_s(void)      { return prospero_media_clock_seconds(); }
  double evo_pb_duration_s(void)      { return media_duration_sec; }
@@ -2194,7 +2921,16 @@
  #include "evo_langpref.h"
  #include <ctype.h>
  
-@@ -508,7 +512,7 @@
+@@ -224,6 +228,8 @@
+ ) {
+     return (
+         codec_id == AV_CODEC_ID_SUBRIP ||
++        codec_id == AV_CODEC_ID_SRT ||
++        codec_id == AV_CODEC_ID_TEXT ||
+         codec_id == AV_CODEC_ID_ASS ||
+         codec_id == AV_CODEC_ID_SSA ||
+         codec_id == AV_CODEC_ID_WEBVTT ||
+@@ -508,7 +514,7 @@
  /*
   * Point `slot` at embedded text stream `stream_index` of `format`: open the
   * decoder its codec needs and start following the stream. Returns 1, or 0 with
@@ -2203,7 +2939,7 @@
   */
  static int prospero_sub_slot_start(
      ProsperoSubSlot *slot,
-@@ -522,18 +526,7 @@
+@@ -522,31 +528,19 @@
      enum AVCodecID codec_id =
          stream->codecpar->codec_id;
  
@@ -2223,7 +2959,13 @@
  
      /*
       * Matroska SubRip packets already contain plain subtitle text.
-@@ -546,7 +539,6 @@
+      * Decode them directly when the PS5 FFmpeg build does not include
+      * a registered SubRip decoder.
+      */
+-    if (codec_id != AV_CODEC_ID_SUBRIP) {
++    if (codec_id != AV_CODEC_ID_SUBRIP && codec_id != AV_CODEC_ID_SRT && codec_id != AV_CODEC_ID_TEXT) {
+         const AVCodec *decoder =
+             avcodec_find_decoder(
                  codec_id
              );
  
@@ -2231,7 +2973,7 @@
          const char *failure = NULL;
  
          if (!decoder) {
-@@ -584,13 +576,6 @@
+@@ -584,13 +578,6 @@
                  );
              }
  
@@ -2245,7 +2987,7 @@
              toast(
                  "SUBTITLES",
                  failure
-@@ -599,12 +584,16 @@
+@@ -599,12 +586,16 @@
              return 0;
          }
  
@@ -2268,7 +3010,197 @@
  
      const char *codec_name =
          avcodec_get_name(
-@@ -1651,73 +1640,60 @@
+@@ -1071,11 +1062,11 @@
+     }
+ 
+     ProsperoBitmapCue *cue = &slot->bitmaps[at];
+-    /* Index 0 of the composed box is left transparent; each rect brings its own
+-     * palette, so the cue keeps one merged palette: rect k's entries are
+-     * re-numbered only when two rects disagree (rare - one PDS serves a set). */
++    /* Reserve index 0 as transparent so calloc(bytes, 1) leaves gaps clear,
++     * remap every rect's own palette into cue->palette, and skip transparent
++     * pixels so overlapping rects never erase an earlier line. */
+     memset(cue->palette, 0, sizeof cue->palette);
+-    int palette_from = -1;
++    int palette_used = 1;
+ 
+     for (unsigned int i = 0; i < subtitle->num_rects; i++) {
+         const AVSubtitleRect *r = subtitle->rects[i];
+@@ -1088,33 +1079,65 @@
+             continue;
+         }
+ 
+-        const uint32_t *palette =
+-            (const uint32_t *)r->data[1];
++        const uint32_t *palette = (const uint32_t *)r->data[1];
+         const int colors = r->nb_colors > 0 && r->nb_colors <= 256 ? r->nb_colors : 256;
+-
+-        if (palette_from < 0) {
+-            /* The palette is 0xAARRGGBB; the frame wants R,G,B,A bytes. */
+-            for (int k = 0; k < colors; k++) {
+-                const uint32_t c = palette[k];
+-                cue->palette[k] =
+-                    (c & 0xff000000u) |
+-                    ((c & 0x000000ffu) << 16) |
+-                    (c & 0x0000ff00u) |
+-                    ((c >> 16) & 0xffu);
+-            }
+-            palette_from = (int)i;
++        uint8_t remap[256];
++        memset(remap, 0, sizeof remap);
++
++        for (int k = 0; k < colors; k++) {
++            const uint32_t c = palette[k];
++            const uint32_t rgba =
++                (c & 0xff000000u) |
++                ((c & 0x000000ffu) << 16) |
++                (c & 0x0000ff00u) |
++                ((c >> 16) & 0xffu);
++            if ((rgba >> 24) == 0) {
++                remap[k] = 0;
++                continue;
++            }
++            int slot_idx = -1;
++            for (int m = 1; m < palette_used; m++) {
++                if (cue->palette[m] == rgba) {
++                    slot_idx = m;
++                    break;
++                }
++            }
++            if (slot_idx < 0 && palette_used < 256) {
++                slot_idx = palette_used++;
++                cue->palette[slot_idx] = rgba;
++            }
++            if (slot_idx < 0) {
++                unsigned best_dist = ~0u;
++                slot_idx = 1;
++                for (int m = 1; m < 256; m++) {
++                    const uint32_t e = cue->palette[m];
++                    int dr = (int)(rgba & 0xffu) - (int)(e & 0xffu);
++                    int dg = (int)((rgba >> 8) & 0xffu) - (int)((e >> 8) & 0xffu);
++                    int db = (int)((rgba >> 16) & 0xffu) - (int)((e >> 16) & 0xffu);
++                    int da = (int)((rgba >> 24) & 0xffu) - (int)((e >> 24) & 0xffu);
++                    unsigned dist = (unsigned)(dr * dr + dg * dg + db * db + da * da);
++                    if (dist < best_dist) {
++                        best_dist = dist;
++                        slot_idx = m;
++                    }
++                }
++            }
++            remap[k] = (uint8_t)slot_idx;
+         }
+ 
+         for (int row = 0; row < r->h; row++) {
+             const uint8_t *src =
+                 r->data[0] + (size_t)row * (size_t)r->linesize[0];
+-
+             uint8_t *dst =
+                 index +
+                 (size_t)(r->y - min_y + row) * (size_t)w +
+                 (size_t)(r->x - min_x);
+-
+-            memcpy(dst, src, (size_t)r->w);
++            for (int col = 0; col < r->w; col++) {
++                const uint8_t mapped = remap[src[col]];
++                if (mapped != 0) {
++                    dst[col] = mapped;
++                }
++            }
+         }
+     }
+ 
+@@ -1126,6 +1149,8 @@
+     cue->h = h;
+     cue->canvas_w = canvas_w > 0 ? canvas_w : 1920;
+     cue->canvas_h = canvas_h > 0 ? canvas_h : 1080;
++    if (max_x > cue->canvas_w) cue->canvas_w = max_x;
++    if (max_y > cue->canvas_h) cue->canvas_h = max_y;
+     cue->index = index;
+     cue->serial = ++slot->bitmap_serial;
+     slot->bitmap_count++;
+@@ -1197,8 +1222,9 @@
+      * Direct Matroska SubRip path.
+      */
+     if (
+-        slot->codec_id ==
+-        AV_CODEC_ID_SUBRIP
++        slot->codec_id == AV_CODEC_ID_SUBRIP ||
++        slot->codec_id == AV_CODEC_ID_SRT ||
++        slot->codec_id == AV_CODEC_ID_TEXT
+     ) {
+         if (
+             !packet->data ||
+@@ -1424,8 +1450,8 @@
+         &slot->ring_mutex
+     );
+ 
+-    const ProsperoEmbeddedSubtitleCue *
+-        selected = NULL;
++    const ProsperoEmbeddedSubtitleCue *active[4];
++    int active_count = 0;
+ 
+     for (
+         int offset = 0;
+@@ -1447,24 +1473,32 @@
+ 
+         if (
+             position >= cue->start_seconds &&
+-            position <= cue->end_seconds
++            position <= cue->end_seconds &&
++            cue->text[0]
+         ) {
+-            if (
+-                !selected ||
+-                cue->start_seconds >
+-                    selected->start_seconds
+-            ) {
+-                selected = cue;
+-            }
+-        }
+-    }
+-
+-    if (selected) {
+-        snprintf(
++            int dup = 0;
++            for (int k = 0; k < active_count; k++) {
++                if (strcmp(active[k]->text, cue->text) == 0) {
++                    dup = 1;
++                    break;
++                }
++            }
++            if (!dup) {
++                if (active_count < 4) {
++                    active[active_count++] = cue;
++                } else {
++                    memmove(&active[0], &active[1], 3 * sizeof(active[0]));
++                    active[3] = cue;
++                }
++            }
++        }
++    }
++
++    for (int k = 0; k < active_count; k++) {
++        prospero_subtitle_append_text(
+             output,
+             output_size,
+-            "%s",
+-            selected->text
++            active[k]->text
+         );
+     }
+ 
+@@ -1636,7 +1670,9 @@
+ 
+     while (
+         text[start] == ' ' ||
+-        text[start] == '\t'
++        text[start] == '\t' ||
++        text[start] == '\r' ||
++        text[start] == '\n'
+     ) {
+         start++;
+     }
+@@ -1651,272 +1687,308 @@
  }
  
  
@@ -2378,6 +3310,8 @@
 -        *end_seconds >=
 -        *start_seconds
 -    );
+-}
+-
 +    const char *p = line;
 +    while (*p == ' ' || *p == '\t') p++;
 +    if (!prospero_subtitle_parse_timestamp(&p, start_seconds)) return 0;
@@ -2388,10 +3322,501 @@
 +    if (!prospero_subtitle_parse_timestamp(&p, end_seconds)) return 0;
 +    /* WebVTT cue settings may follow the end timestamp. */
 +    return *end_seconds >= *start_seconds;
++}
++
++
++static int prospero_subtitle_ascii_ieq(const char *s, const char *lit, size_t n) {
++    for (size_t i = 0; i < n; i++) {
++        unsigned char a = (unsigned char)s[i];
++        unsigned char b = (unsigned char)lit[i];
++        if (!a) return 0;
++        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
++        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
++        if (a != b) return 0;
++    }
++    return 1;
++}
++
++static int prospero_subtitle_decode_entity(const char *p, size_t *consumed, char *out) {
++    if (*p != '&') return 0;
++    if (prospero_subtitle_ascii_ieq(p, "&lt;", 4))   { *consumed = 4; *out = '<';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&gt;", 4))   { *consumed = 4; *out = '>';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&amp;", 5))  { *consumed = 5; *out = '&';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&nbsp;", 6)) { *consumed = 6; *out = ' ';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&quot;", 6)) { *consumed = 6; *out = '"';  return 1; }
++    if (prospero_subtitle_ascii_ieq(p, "&apos;", 6)) { *consumed = 6; *out = '\''; return 1; }
++    if (p[1] == '#') {
++        size_t i = 2;
++        unsigned val = 0;
++        int digits = 0;
++        if (p[i] == 'x' || p[i] == 'X') {
++            i++;
++            while (p[i] && digits < 6) {
++                unsigned char c = (unsigned char)p[i];
++                unsigned d;
++                if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
++                else if (c >= 'a' && c <= 'f') d = (unsigned)(10 + c - 'a');
++                else if (c >= 'A' && c <= 'F') d = (unsigned)(10 + c - 'A');
++                else break;
++                val = (val << 4) | d;
++                digits++;
++                i++;
++            }
++        } else {
++            while (p[i] >= '0' && p[i] <= '9' && digits < 7) {
++                val = val * 10u + (unsigned)(p[i] - '0');
++                digits++;
++                i++;
++            }
++        }
++        if (digits > 0 && p[i] == ';') {
++            if (val == 160u) { *consumed = i + 1; *out = ' '; return 1; }
++            if (val >= 32u && val <= 126u) { *consumed = i + 1; *out = (char)val; return 1; }
++        }
++    }
++    return 0;
++}
++
++static int prospero_subtitle_is_known_tag_name(const char *s, size_t len) {
++    static const char *const kTags[] = {
++        "i", "b", "u", "s", "p", "c", "v", "br", "rt", "rb", "rp",
++        "font", "span", "ruby", "lang"
++    };
++    for (size_t i = 0; i < sizeof(kTags) / sizeof(kTags[0]); i++) {
++        size_t tlen = strlen(kTags[i]);
++        if (len == tlen && prospero_subtitle_ascii_ieq(s, kTags[i], tlen))
++            return 1;
++    }
++    return 0;
++}
++
++static int prospero_subtitle_is_angle_tag(const char *p, size_t *end_offset, int *is_br) {
++    *is_br = 0;
++    if (p[0] != '<') return 0;
++    size_t pos = 1;
++    int had_space = 0;
++    while (p[pos] == ' ' || p[pos] == '\t') { had_space = 1; pos++; }
++    int closing = 0;
++    if (p[pos] == '/') {
++        closing = 1;
++        pos++;
++        while (p[pos] == ' ' || p[pos] == '\t') { had_space = 1; pos++; }
++    }
++    unsigned char c1 = (unsigned char)p[pos];
++    int kind = 0; /* 1 = HTML/VTT tag, 2 = VTT timestamp tag */
++    if ((c1 >= 'A' && c1 <= 'Z') || (c1 >= 'a' && c1 <= 'z') || (!closing && !had_space && c1 == '!')) {
++        kind = 1;
++    } else if (!closing && !had_space && c1 >= '0' && c1 <= '9') {
++        kind = 2;
++    }
++    if (!kind) return 0;
++    size_t name_start = pos;
++    size_t name_end = pos;
++    if (kind == 1) {
++        while ((p[name_end] >= 'A' && p[name_end] <= 'Z') ||
++               (p[name_end] >= 'a' && p[name_end] <= 'z')) {
++            name_end++;
++        }
++        if (had_space && !prospero_subtitle_is_known_tag_name(p + name_start, name_end - name_start))
++            return 0;
++    }
++    for (size_t k = pos; p[k] && p[k] != '\n' && p[k] != '\r' && p[k] != '<'; k++) {
++        if (p[k] == '>') {
++            if (kind == 1 && had_space) {
++                for (size_t j = name_end; j < k; j++) {
++                    if (p[j] != ' ' && p[j] != '\t' && p[j] != '/') return 0;
++                }
++            }
++            if (kind == 2) {
++                int has_colon = 0;
++                for (size_t j = 1; j < k; j++) {
++                    unsigned char ch = (unsigned char)p[j];
++                    if (ch == ':') has_colon = 1;
++                    else if (!((ch >= '0' && ch <= '9') || ch == '.')) return 0;
++                }
++                if (!has_colon) return 0;
++            }
++            if (kind == 1 && !closing && (name_end - name_start) == 2 &&
++                prospero_subtitle_ascii_ieq(p + name_start, "br", 2)) {
++                unsigned char next = (unsigned char)p[name_end];
++                if (next == '>' || next == '/' || next == ' ' || next == '\t')
++                    *is_br = 1;
++            }
++            *end_offset = k;
++            return 1;
++        }
++    }
++    return 0;
++}
+ 
+ static void prospero_subtitle_clean_line(
+     const char *input,
+     char *output,
+     size_t output_size
+ ) {
+-    if (
+-        !input ||
+-        !output ||
+-        output_size == 0
+-    ) {
++    if (!input || !output || output_size == 0) {
+         return;
+     }
+ 
++    /* Decode HTML entities (up to 3 passes for double-encoded &amp;lt;i&amp;gt;)
++     * so escaped tags are stripped alongside raw tags instead of showing literally. */
++    char buf_a[1536];
++    char buf_b[1536];
++    const char *src = input;
++    char *decoded = buf_a;
++    for (int pass = 0; pass < 3; pass++) {
++        char *dst = (pass % 2 == 0) ? buf_a : buf_b;
++        size_t dlen = 0;
++        int changed = 0;
++        for (size_t i = 0; src[i] && dlen + 1 < sizeof(buf_a); i++) {
++            size_t consumed = 0;
++            char ch = 0;
++            if (prospero_subtitle_decode_entity(src + i, &consumed, &ch)) {
++                dst[dlen++] = ch;
++                i += consumed - 1;
++                changed = 1;
++                continue;
++            }
++            dst[dlen++] = src[i];
++        }
++        dst[dlen] = 0;
++        decoded = dst;
++        src = dst;
++        if (!changed) break;
++    }
++
+     size_t write_index = 0;
+-    int inside_angle_tag = 0;
+-    int inside_brace_tag = 0;
+-
+-    for (
+-        size_t index = 0;
+-        input[index] &&
+-        write_index + 1 < output_size;
+-        index++
+-    ) {
+-        unsigned char value =
+-            (unsigned char)input[index];
++
++    for (size_t index = 0; decoded[index] && write_index + 1 < output_size; index++) {
++        unsigned char value = (unsigned char)decoded[index];
++
++        if (value == '\r') {
++            continue;
++        }
+ 
+         if (value == '<') {
+-            inside_angle_tag = 1;
+-            continue;
+-        }
+-
+-        if (
+-            inside_angle_tag &&
+-            value == '>'
+-        ) {
+-            inside_angle_tag = 0;
+-            continue;
++            size_t tag_end = 0;
++            int is_br = 0;
++            if (prospero_subtitle_is_angle_tag(decoded + index, &tag_end, &is_br)) {
++                if (is_br) output[write_index++] = '\n';
++                index += tag_end;
++                continue;
++            }
+         }
+ 
+         if (value == '{') {
+-            inside_brace_tag = 1;
+-            continue;
+-        }
+-
+-        if (
+-            inside_brace_tag &&
+-            value == '}'
+-        ) {
+-            inside_brace_tag = 0;
+-            continue;
+-        }
+-
+-        if (
+-            inside_angle_tag ||
+-            inside_brace_tag
+-        ) {
+-            continue;
+-        }
+-
+-        if (
+-            value == '\\' &&
+-            (
+-                input[index + 1] == 'N' ||
+-                input[index + 1] == 'n'
+-            )
+-        ) {
+-            output[write_index++] = '\n';
+-            index++;
+-            continue;
+-        }
+-
+-        if (
+-            strncmp(
+-                input + index,
+-                "&amp;",
+-                5
+-            ) == 0
+-        ) {
+-            output[write_index++] = '&';
+-            index += 4;
+-            continue;
+-        }
+-
+-        if (
+-            strncmp(
+-                input + index,
+-                "&lt;",
+-                4
+-            ) == 0
+-        ) {
+-            output[write_index++] = '<';
+-            index += 3;
+-            continue;
+-        }
+-
+-        if (
+-            strncmp(
+-                input + index,
+-                "&gt;",
+-                4
+-            ) == 0
+-        ) {
+-            output[write_index++] = '>';
+-            index += 3;
+-            continue;
+-        }
+-
+-        if (
+-            strncmp(
+-                input + index,
+-                "&nbsp;",
+-                6
+-            ) == 0
+-        ) {
+-            output[write_index++] = ' ';
+-            index += 5;
+-            continue;
+-        }
+-
+-        /*
+-         * Normalize common UTF-8 punctuation to characters supported
+-         * by the current UI font.
+-         */
+-        if (
+-            value == 0xE2 &&
+-            (unsigned char)input[index + 1] == 0x80
+-        ) {
+-            unsigned char third =
+-                (unsigned char)input[index + 2];
+-
+-            if (
+-                third == 0x98 ||
+-                third == 0x99
+-            ) {
++            size_t close = 0;
++            for (size_t k = index + 1; decoded[k] && decoded[k] != '\n' && decoded[k] != '\r'; k++) {
++                if (decoded[k] == '}') {
++                    close = k;
++                    break;
++                }
++            }
++            if (close) {
++                index = close;
++                continue;
++            }
++        }
++
++        if (value == '\\') {
++            if (decoded[index + 1] == 'N' || decoded[index + 1] == 'n') {
++                output[write_index++] = '\n';
++                index++;
++                continue;
++            }
++            if (decoded[index + 1] == 'h') {
++                output[write_index++] = ' ';
++                index++;
++                continue;
++            }
++        }
++
++        if (value == 0xE2 && (unsigned char)decoded[index + 1] == 0x80) {
++            unsigned char third = (unsigned char)decoded[index + 2];
++            if (third == 0x98 || third == 0x99) {
+                 output[write_index++] = '\'';
+                 index += 2;
+                 continue;
+             }
+-
+-            if (
+-                third == 0x9C ||
+-                third == 0x9D
+-            ) {
++            if (third == 0x9C || third == 0x9D) {
+                 output[write_index++] = '"';
+                 index += 2;
+                 continue;
+             }
+-
+-            if (
+-                third == 0x93 ||
+-                third == 0x94
+-            ) {
++            if (third == 0x93 || third == 0x94) {
+                 output[write_index++] = '-';
+                 index += 2;
+                 continue;
+             }
+-
+             if (third == 0xA6) {
+-                if (
+-                    write_index + 3 <
+-                    output_size
+-                ) {
++                if (write_index + 3 < output_size) {
+                     output[write_index++] = '.';
+                     output[write_index++] = '.';
+                     output[write_index++] = '.';
+                 }
+-
+                 index += 2;
+                 continue;
+             }
+         }
+ 
+-        if (
+-            value == 0xC2 &&
+-            (unsigned char)input[index + 1] == 0xA0
+-        ) {
++        if (value == 0xC2 && (unsigned char)decoded[index + 1] == 0xA0) {
+             output[write_index++] = ' ';
+             index++;
+             continue;
+         }
+ 
+-        /*
+-         * #81: pass UTF-8 through untouched. The old code folded every byte
+-         * >= 128 to '?' because the bitmap caption font was ASCII-only; the
+-         * RmlUi caption overlay renders real Unicode (Noto / DejaVu fallback
+-         * faces). Continuation bytes fall through to the copy below, so the
+-         * whole sequence is preserved. The curly-quote / dash / ellipsis
+-         * normalisation above still runs (harmless, and keeps lines compact).
+-         */
+-
+         if (value == '\t') {
+             value = ' ';
+         }
+ 
+-        output[write_index++] =
+-            (char)value;
++        output[write_index++] = (char)value;
+     }
+ 
+     output[write_index] = 0;
+@@ -2104,6 +2176,12 @@
+ 
+     while (t->text[t->pos] && n + 1 < size) {
+         char c = t->text[t->pos++];
++
++        if (c == '\r') {
++            if (t->text[t->pos] == '\n') t->pos++;
++            line[n++] = '\n';
++            break;
++        }
+ 
+         line[n++] = c;
+ 
+@@ -2355,33 +2433,53 @@
+ prospero_subtitle_active_cue(
+     double position
+ ) {
+-    int low = 0;
+-    int high =
+-        prospero_subtitle_count - 1;
+-
+-    while (low <= high) {
+-        int middle =
+-            low + (high - low) / 2;
+-
+-        const ProsperoSubtitleCue *cue =
+-            &prospero_subtitle_cues[middle];
+-
++    static ProsperoSubtitleCue combined;
++    const ProsperoSubtitleCue *active[4];
++    int active_count = 0;
++
++    for (int i = 0; i < prospero_subtitle_count; i++) {
++        const ProsperoSubtitleCue *cue = &prospero_subtitle_cues[i];
+         if (
+-            position <
+-            cue->start_seconds
++            position >= cue->start_seconds &&
++            position <= cue->end_seconds &&
++            cue->text[0]
+         ) {
+-            high = middle - 1;
+-        } else if (
+-            position >
+-            cue->end_seconds
+-        ) {
+-            low = middle + 1;
+-        } else {
+-            return cue;
+-        }
+-    }
+-
+-    return NULL;
++            int dup = 0;
++            for (int k = 0; k < active_count; k++) {
++                if (strcmp(active[k]->text, cue->text) == 0) {
++                    dup = 1;
++                    break;
++                }
++            }
++            if (!dup) {
++                if (active_count < 4) {
++                    active[active_count++] = cue;
++                } else {
++                    memmove(&active[0], &active[1], 3 * sizeof(active[0]));
++                    active[3] = cue;
++                }
++            }
++        }
++    }
++
++    if (active_count == 0) {
++        return NULL;
++    }
++    if (active_count == 1) {
++        return active[0];
++    }
++
++    combined.start_seconds = active[0]->start_seconds;
++    combined.end_seconds = active[0]->end_seconds;
++    combined.text[0] = 0;
++    for (int k = 0; k < active_count; k++) {
++        if (active[k]->start_seconds < combined.start_seconds)
++            combined.start_seconds = active[k]->start_seconds;
++        if (active[k]->end_seconds > combined.end_seconds)
++            combined.end_seconds = active[k]->end_seconds;
++        prospero_subtitle_append_text(combined.text, sizeof(combined.text), active[k]->text);
++    }
++    return &combined;
  }
  
- 
-@@ -2929,9 +2905,10 @@
+ /* PROSPERO_SRT_MODULE_END */
+@@ -2929,9 +3027,10 @@
  
  /*
   * Make `track` the primary: -1 for the external SRT, or an embedded stream
@@ -2405,7 +3830,7 @@
   * index, which left the old track's decoder and cues behind - harmless for two
   * SubRip tracks, wrong the moment a file mixes ASS and SubRip.) The same
   * source cannot be both tracks, so a secondary that held it is dropped.
-@@ -2948,6 +2925,7 @@
+@@ -2948,6 +3047,7 @@
  
          prospero_subtitle_use_external = 1;
          prospero_subtitle_enabled = 1;
@@ -2413,7 +3838,7 @@
  
          return 1;
      }
-@@ -2971,23 +2949,30 @@
+@@ -2971,23 +3071,30 @@
          return 0;
      }
  
@@ -2455,7 +3880,7 @@
  }
  
  /* PROSPERO_SECONDARY_SUBTITLE_END */
-@@ -3111,3 +3096,21 @@
+@@ -3111,3 +3218,21 @@
  }
  
  /* PROSPERO_SUBTITLE_AUTOSYNC_END */
@@ -2477,6 +3902,16 @@
 +    if (out->external && evo_osubs_active() >= 0)
 +        evo_osubs_remembered(out->path, sizeof out->path, out->label, sizeof out->label);
 +}
+--- a/projects/evoplayer/pp/include/pp_playback.h
++++ b/projects/evoplayer/pp/include/pp_playback.h
+@@ -171,6 +171,7 @@
+ void pp_playback_set_clock_source(pp_playback *pb, pp_clock_source_fn fn, void *user);
+ 
+ void pp_playback_notify_seek_begin(pp_playback *pb, int64_t target_pts_us);
++void pp_playback_rearm_seek_discard(pp_playback *pb, int64_t target_pts_us);
+ void pp_playback_notify_seek_end(pp_playback *pb, int success,
+                                  uint64_t discarded, uint64_t elapsed_ms);
+ 
 --- a/projects/evoplayer/pp/src/evo_theme.c
 +++ b/projects/evoplayer/pp/src/evo_theme.c
 @@ -28,7 +28,7 @@
@@ -2488,6 +3923,36 @@
  #ifndef EVO_THEME_DIR
  #ifdef EVO_APP_MODULE
  #define EVO_THEME_DIR evo_data_path("themes")
+--- a/projects/evoplayer/pp/src/pp_playback.c
++++ b/projects/evoplayer/pp/src/pp_playback.c
+@@ -577,6 +577,27 @@
+         pthread_mutex_unlock(mtx(pb));
+ }
+ 
++/* Re-arm the discard gate, keep a safe owned hold frame before decoder flush,
++ * and clear stale pre-seek display PTS after both workers are parked so an
++ * in-flight pre-seek frame on a backward seek cannot have cleared seek_discarding. */
++void pp_playback_rearm_seek_discard(pp_playback *pb, int64_t target_pts_us)
++{
++    if (!pb)
++        return;
++    if (pb->lock)
++        pthread_mutex_lock(mtx(pb));
++    if (!pb->hold_valid)
++        pb->hold_valid = hold_snapshot(pb);
++    pb->display_pts_us = -1;
++    pb->next_pts_us = -1;
++    pb->prev_pts_us = -1;
++    pb->seek_target_us = target_pts_us;
++    pb->seek_discarding = 1;
++    if (pb->lock)
++        pthread_mutex_unlock(mtx(pb));
++    pp_clock_pause(&pb->clock);
++}
++
+ void pp_playback_notify_seek_end(pp_playback *pb, int success,
+                                  uint64_t discarded, uint64_t elapsed_ms)
+ {
 --- a/projects/evoplayer/sce_sys/param.json
 +++ b/projects/evoplayer/sce_sys/param.json
 @@ -7,10 +7,10 @@
@@ -2500,7 +3965,7 @@
 -  "contentId": "UP9000-PPSA99039_00-EVOPLAYER0000000",
 -  "contentVersion": "01.013.050",
 +  "contentId": "UP9000-PPSA99996_00-NUVIOPS500000000",
-+  "contentVersion": "01.000.015",
++  "contentVersion": "01.000.016",
    "downloadDataSize": 256,
    "gameIntent": {
      "permittedIntents": [
@@ -2870,7 +4335,7 @@
      { "2: beside the rail, parts=0x7 control=0",    2, 108,  0, 1812, 1080, 0x7, 0x0 },
      { "3: inset card, parts=0 control=0x1",         2, 148, 40, 1732, 1000, 0x0, 0x1 },
      { "4: inset card, parts=0xFF control=0xFF",     2, 148, 40, 1732, 1000, 0xFF, 0xFF },
-@@ -180,7 +187,11 @@
+@@ -180,7 +187,13 @@
  static int  s_hold_frames = 25 * 60;
  
  static char s_url[1024];
@@ -2879,11 +4344,13 @@
 +static int s_settings_requested;
 +static char s_hook_profile[16];
 +static uint32_t s_controller_options, s_controller_menu, s_controller_navigation, s_controller_keyboard;
-+static int s_controller_direction, s_controller_shortcut;      /* "" = media server, "nuvio" */
++static int s_controller_direction, s_controller_shortcut;
++int nuvio_remote_menu_seen(void);
++int nuvio_remote_glyphs(void);      /* "" = media server, "nuvio" */
  static char s_open_url[2048];        /* what the dialog opens first */
  static char s_reopen_url[2048];      /* where it reopens after playback */
  
-@@ -195,12 +206,35 @@
+@@ -195,12 +208,35 @@
  static int  s_play_pending = 0;
  static char s_play_url[2048];
  static char s_play_title[256];
@@ -2919,7 +4386,17 @@
  
  /* ---- shared with the server threads (s_mx) ---- */
  
-@@ -227,6 +261,7 @@
+@@ -220,6 +256,9 @@
+ static pthread_mutex_t s_mx = PTHREAD_MUTEX_INITIALIZER;
+ static int  s_listen_fd  = -1;
+ static volatile int s_srv_stop = 0;
++static volatile int s_srv_dead = 0;
++static pthread_t s_accept_th;
++static int s_accept_running = 0;
+ static int  s_handoff_ready = 0;
+ static int  s_close_req = 0;         /* the page's "Back to EVO" button */
+ static int  s_hook_seen = 0;         /* the page fetched /evo/hook.js: it loaded */
+@@ -227,6 +266,7 @@
  static char s_h_url[2048];
  static char s_h_title[256];
  static char s_h_return[2048];
@@ -2927,7 +4404,7 @@
  
  /*
   * The page's localStorage, kept by EVO. The PS5's browser dialog starts every
-@@ -415,17 +450,34 @@
+@@ -415,17 +455,37 @@
   * save whenever it changes: every 5 s, synchronously before a handoff or Back
   * to EVO, and by beacon when the page goes away. Values over 512 KB are
   * caches, not settings, and are left out. */
@@ -2945,15 +4422,18 @@
 +/* Storage reads must be complete; an unavailable store is not an empty store.
 + * Explicit Storage mutations authorize deletions, including sign-out/reset.
 + * Only an acknowledged, serialized loopback POST advances lastSnap. */
-+"var lastSnap=null,storeReady=false,ls=null,known=Object.create(null);"
++"var lastSnap=null,storeReady=false,ls=null,known=Object.create(null),restoreErr='';"
 +"function snap(){try{var o=Object.create(null),seen=Object.create(null),n=ls.length;"
 +" for(var i=0;i<n;i++){var k=ls.key(i);if(k===null||seen[k])return null;var v=ls.getItem(k);"
 +"  if(v===null)return null;seen[k]=true;if(v.length<=524288)o[k]=v;}"
 +" if(ls.length!==n)return null;for(var k in known){if(!seen[k])return null;}"
 +" known=seen;return JSON.stringify(o);}catch(e){return null;}}"
-+"try{ls=localStorage;if(!sessionStorage.getItem('__evoRestored')){"
-+" var sx=new XMLHttpRequest();sx.open('GET','/evo/storage',false);sx.send(null);"
-+" if(sx.status!==200)throw Error('Storage restore unavailable');var so=JSON.parse(sx.responseText);"
++"try{ls=localStorage;if(!sessionStorage.getItem('__evoRestored')||ls.length===0){"
++" var sx=null;for(var a=0;a<3;a++){try{sx=new XMLHttpRequest();sx.open('GET','/evo/storage',false);sx.send(null);"
++"  if(sx.status===200)break;}catch(re){sx=null;}"
++"  if(a<2){var u=Date.now()+100;while(Date.now()<u){}}}"
++" if(!sx||sx.status!==200)throw Error('Storage restore unavailable'+(sx?' ('+sx.status+')':''));"
++" var so=JSON.parse(sx.responseText);"
 +" if(!so||typeof so!=='object'||Array.isArray(so))throw Error('Invalid saved storage');"
 +" for(var sk in so){if(typeof so[sk]!=='string')throw Error('Invalid saved value');known[sk]=true;}"
 +" ls.clear();for(var sk in so){ls.setItem(sk,so[sk]);}"
@@ -2965,7 +4445,7 @@
 +"   if(method==='clear')known=Object.create(null);else if(method==='removeItem')delete known[String(arguments[0])];"
 +"   else known[String(arguments[0])]=true;}return result;};sp[method]=wrapped;"
 +"  if(sp[method]!==wrapped)throw Error('Storage mutation tracking unavailable');});storeReady=true;"
-+"}catch(e){storeReady=false;}"
++"}catch(e){storeReady=false;restoreErr=String((e&&e.message)||e);}"
 +"function saveNow(kind){if(!storeReady)return;try{var sv=snap();if(sv===null||sv===lastSnap)return;"
 +" var x=new XMLHttpRequest();x.open('POST','/evo/storage',false);x.setRequestHeader('Content-Type','application/json');"
 +" x.send(sv);if(x.status===204)lastSnap=sv;}catch(e){}}"
@@ -2973,7 +4453,15 @@
  "setInterval(function(){saveNow(0);},5000);"
  "window.addEventListener('pagehide',function(){saveNow(2);});"
  "document.addEventListener('visibilitychange',function(){if(document.hidden)saveNow(2);});"
-@@ -444,27 +496,22 @@
+@@ -435,6 +495,7 @@
+  * a page running in the console's browser. Capped per page. */
+ "var logN=0;function evoLog(m){if(logN++>300)return;try{var x=new XMLHttpRequest();"
+ " x.open('GET','/evo/log?m='+encodeURIComponent(String(m).substring(0,200)),true);x.send(null);}catch(e){}}"
++"if(restoreErr)evoLog('storage: '+restoreErr);"
+ "window.addEventListener('error',function(e){evoLog('js error: '+e.message+' @'+String(e.filename||'').split('/').pop()+':'+e.lineno);});"
+ "window.addEventListener('unhandledrejection',function(e){var r=e.reason;evoLog('rejection: '+(r&&(r.message||r)));});"
+ "document.addEventListener('keydown',function(e){evoLog('key '+e.key+' code='+e.keyCode);},true);"
+@@ -444,27 +505,22 @@
  "function playerShown(){var p=document.getElementById('player');return !!(p&&p.style.display==='block');}"
  "function okEl(el){if(!NUVIO)return 1;return !!(el&&(el.id==='videoPlayer'||(el.closest&&el.closest('#player'))));}"
  "if(NUVIO){HTMLMediaElement.prototype.canPlayType=function(){return 'probably';};}"
@@ -3014,7 +4502,7 @@
  /* Where to come back to: the last page that is not the site's own player.
   * By the time the hook fires, the site has already routed to its player
   * (Emby: #!/videoosd/...), and reopening THAT leaves an empty player with no
-@@ -481,7 +528,7 @@
+@@ -481,7 +537,7 @@
  "function note(){if(!isPlayerUrl(location.href))good=location.href;}"
  "window.addEventListener('hashchange',note);window.addEventListener('popstate',note);"
  "['pushState','replaceState'].forEach(function(k){var o=history[k];"
@@ -3023,16 +4511,16 @@
  "function isStream(u){var l=String(u||'').toLowerCase();"
  " if(l.indexOf('blob:')==0||l.indexOf('data:')==0)return 0;"
  " if(NUVIO)return l.indexOf('http')==0||l.indexOf('/')==0;"
-@@ -493,14 +540,23 @@
+@@ -493,14 +549,23 @@
  " if(i<0)i=l.indexOf('/audio/');if(i<0)return '';var p=String(u).substring(i+1).split('/');return p[1]||'';}"
  "function handoff(u){evoLog('handoff '+String(u).substring(0,150));if(sent)return 1;sent=1;setTimeout(function(){sent=0;},30000);"
  " var abs=new URL(u,location.href).href,id=itemId(abs),done=0;"
 -" function go(t){if(done)return;done=1;saveNow(1);"
-+" function go(t){if(done)return;done=1;function play(skip){if(skip===null)return;var back=good,start=0,session='',next='';"
++" function go(t){if(done)return;done=1;var reset=function(){done=0;if(typeof sent!=='undefined')sent=0;};function play(skip){if(skip===null){reset();return;}var back=good,start=0,session='',next='';"
 +" if(NUVIO){if(window.__nuvioSavePlaybackReturn)session=window.__nuvioSavePlaybackReturn()||'';"
 +" if(window.__nuvioPlaybackNextPolicy)next=window.__nuvioPlaybackNextPolicy(session);"
 +" if(window.__nuvioPlaybackStartSeconds)start=window.__nuvioPlaybackStartSeconds();"
-+" var ret=new URL(good,location.href);ret.searchParams.set(\"nuvioPlaybackReturn\",\"1\");back=ret.href;}saveNow(1);function launch(){"
++" var ret=new URL(good,location.href);ret.searchParams.set(\"nuvioPlaybackReturn\",\"1\");back=ret.href;}saveNow(1);function launch(){var fp="
  "  fetch('/evo/play?url='+encodeURIComponent(abs)+'&title='+encodeURIComponent(t||'')+"
 -"   '&return='+encodeURIComponent(good));}"
 -" if(NUVIO){var pr=(lastState&&lastState.params)||{},ks=['title','name','metaTitle','itemTitle','showTitle'],t='';"
@@ -3040,7 +4528,7 @@
 -/* The stream screen, still in the DOM under the player, has it in text. */
 -"  nvNoteTitle();if(nvTitle)t=nvTitle;"
 -"  go(t||document.title);return 1;}"
-+"   '&return='+encodeURIComponent(back)+'&start='+encodeURIComponent(start)+'&session='+encodeURIComponent(session)+'&skip='+encodeURIComponent(skip||'')+'&next='+encodeURIComponent(next));}if(NUVIO&&window.__nuvioSendPresentation){window.__nuvioSendPresentation(session).then(function(ok){if(ok&&window.__nuvioSendSubtitles){window.__nuvioSendSubtitles(session).then(function(sent){if(sent)launch();else done=0;});}else if(ok)launch();else done=0;},function(){done=0;});}else launch();}if(NUVIO){Promise.all([window.__nuvioPlaybackSkipSegments?window.__nuvioPlaybackSkipSegments():Promise.resolve(''),window.__nuvioPreparePresentation?window.__nuvioPreparePresentation():Promise.resolve(true),window.__nuvioPrepareSubtitles?window.__nuvioPrepareSubtitles():Promise.resolve(true)]).then(function(v){if(v[1]!==null&&v[2]!==null)play(v[0]);},function(){done=0;});}else play('');}"
++"   '&return='+encodeURIComponent(back)+'&start='+encodeURIComponent(start)+'&session='+encodeURIComponent(session)+'&skip='+encodeURIComponent(skip||'')+'&next='+encodeURIComponent(next));if(fp&&typeof fp.then==='function')fp.then(function(r){if(r&&r.ok===false)reset();},reset);}if(NUVIO&&window.__nuvioSendPresentation){window.__nuvioSendPresentation(session).then(function(ok){if(ok&&window.__nuvioSendSubtitles){window.__nuvioSendSubtitles(session).then(function(subOk){if(subOk)launch();else reset();},reset);}else if(ok)launch();else reset();},reset);}else launch();}if(NUVIO){Promise.all([window.__nuvioPlaybackSkipSegments?window.__nuvioPlaybackSkipSegments():Promise.resolve(''),window.__nuvioPreparePresentation?window.__nuvioPreparePresentation():Promise.resolve(true),window.__nuvioPrepareSubtitles?window.__nuvioPrepareSubtitles():Promise.resolve(true)]).then(function(v){if(v[1]!==null&&v[2]!==null)play(v[0]);else reset();},reset);}else play('');}"
 +" if(NUVIO){var wt=window.__nuvioPlaybackTitle?window.__nuvioPlaybackTitle():'';"
 +"  if(!wt){var pr=(lastState&&lastState.params)||{},ks=['playerTitle','title','name','metaTitle','itemTitle','showTitle','fallbackTitle'],t='';"
 +"   for(var q=0;q<ks.length&&!t;q++){var v=typeof pr[ks[q]]==='string'?pr[ks[q]].trim():'';if(v&&v!=='Untitled'&&v!=='Nuvio'&&v!=='Nuvio Pro')t=v;}"
@@ -3054,7 +4542,7 @@
  " setTimeout(function(){go(document.title);},1500);"
  " try{var ac=window.ApiClient;if(ac&&id){ac.getItem(ac.getCurrentUserId(),id).then(function(it){"
  "  var n=(it&&it.Name)||'';if(it&&it.SeriesName)n=it.SeriesName+' - '+n;go(n);},"
-@@ -537,11 +593,11 @@
+@@ -537,11 +602,11 @@
   * panicked the console. Re-added on a timer in case the site rebuilds the
   * page body. */
  "function addClose(){if(!document.body||document.getElementById('__evoClose'))return;"
@@ -3069,7 +4557,7 @@
  "setInterval(addClose,2000);"
  "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',addClose);else addClose();"
  "})();";
-@@ -785,17 +841,974 @@
+@@ -785,17 +850,1893 @@
          snprintf(out, cap, "%s", in);
  }
  
@@ -3235,10 +4723,10 @@
 +    if (!matches) {
 +        tlog("progress serve 404");
 +        respond(fd, "404 Not Found", "text/plain", "", 0);
-+    } else if (!finished && position <= 0.0 && !return_detail) {
++    } else if (!finished && position <= 0.0 && !return_detail && !played && !next_episode && !recommendation) {
 +        tlog("progress serve 409");
 +        respond(fd, "409 Conflict", "text/plain", "", 0);
-+    } else if (position <= 0.0 && !return_detail) {
++    } else if (position <= 0.0 && !return_detail && !played && !next_episode && !recommendation) {
 +        respond(fd, "204 No Content", "text/plain", "", 0);
 +    } else {
 +        int size = snprintf(body, sizeof body,
@@ -4006,6 +5494,923 @@
 +    pthread_mutex_unlock(&s_mx);
 +}
 +
++/* Included in evo_webui.c. Native PS5 in-app self-update worker and endpoints.
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * Launches /app0/self-updater.elf through the loopback ELF loader (half-closing
++ * the transfer so pre-v0.21 and newer loaders both start the payload), accepts
++ * its one-time loopback rendezvous connection, streams the verified release ZIP
++ * over PSU1 via FFmpeg's HTTPS client, and requests a clean GPU-drained app exit
++ * once the helper confirms "applying".
++ */
++#include "ps5_self_update_protocol.h"
++#include "cJSON.h"
++
++#ifndef SELF_UPDATE_HOST_TEST
++#include <libavformat/avio.h>
++#include <libavutil/dict.h>
++#include <libavutil/error.h>
++#include <libavutil/time.h>
++#endif
++#include <openssl/evp.h>
++#include <ctype.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <netinet/in.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#ifndef SELF_UPDATE_URL_PREFIX
++#define SELF_UPDATE_URL_PREFIX "https://github.com/speed-y/nuvio-pro-ps5/releases/download/"
++#endif
++
++#ifndef SELF_UPDATE_URL_SUFFIX
++#define SELF_UPDATE_URL_SUFFIX "/PPSA99996.zip"
++#endif
++
++#ifndef SELF_UPDATE_TITLE_ID
++#define SELF_UPDATE_TITLE_ID "PPSA99996"
++#endif
++
++#ifndef SELF_UPDATE_APP_NAME
++#define SELF_UPDATE_APP_NAME "Nuvio Pro"
++#endif
++
++#ifndef SELF_UPDATE_MIN_BYTES
++#define SELF_UPDATE_MIN_BYTES SELF_UPDATE_MIN_ARCHIVE
++#endif
++
++static pthread_mutex_t s_upd_mx = PTHREAD_MUTEX_INITIALIZER;
++static int s_upd_active = 0;
++static int s_upd_cancel = 0;
++static int s_upd_apply_req = 0;
++static int s_upd_blocked = 0;
++static int s_upd_exit_requested = 0;
++static const char *s_upd_phase = "idle";
++static uint64_t s_upd_done = 0;
++static uint64_t s_upd_total = 0;
++static char s_upd_error[192];
++
++typedef struct {
++    char url[512];
++    char sha256[65];
++    char version[40];
++    char content_version[16];
++    char installed_version[16];
++    uint64_t size;
++} upd_job_req_t;
++
++static upd_job_req_t s_upd_req;
++
++static int64_t upd_now_ms(void)
++{
++    struct timespec ts;
++    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
++    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static void upd_set_state(const char *phase, uint64_t done, uint64_t total, const char *err)
++{
++    pthread_mutex_lock(&s_upd_mx);
++    s_upd_phase = phase;
++    s_upd_done = done;
++    s_upd_total = total;
++    if (err) snprintf(s_upd_error, sizeof s_upd_error, "%s", err);
++    else if (strcmp(phase, "failed") != 0) s_upd_error[0] = '\0';
++    pthread_mutex_unlock(&s_upd_mx);
++}
++
++static int upd_is_cancelled(void)
++{
++    pthread_mutex_lock(&s_upd_mx);
++    int c = s_upd_cancel;
++    pthread_mutex_unlock(&s_upd_mx);
++    return c;
++}
++
++static int upd_valid_hex64(const char *s)
++{
++    if (!s || strlen(s) != 64) return 0;
++    for (size_t i = 0; i < 64; ++i) {
++        if (!isxdigit((unsigned char)s[i])) return 0;
++    }
++    return 1;
++}
++
++static int upd_valid_url(const char *url)
++{
++    if (!url) return 0;
++    size_t len = strlen(url);
++    size_t plen = strlen(SELF_UPDATE_URL_PREFIX);
++    size_t slen = strlen(SELF_UPDATE_URL_SUFFIX);
++    if (len <= plen + slen || len >= sizeof s_upd_req.url) return 0;
++    if (strncmp(url, SELF_UPDATE_URL_PREFIX, plen) != 0) return 0;
++    if (strcmp(url + len - slen, SELF_UPDATE_URL_SUFFIX) != 0) return 0;
++    for (size_t i = 0; i < len; ++i) {
++        unsigned char c = (unsigned char)url[i];
++        if (c <= 0x20 || c >= 0x7f) return 0;
++    }
++    return 1;
++}
++
++static int upd_valid_content_version(const char *s)
++{
++    if (!s || !s[0] || strlen(s) >= 16) return 0;
++    unsigned a = 0, b = 0, c = 0;
++    int n = 0;
++    return sscanf(s, "%u.%u.%u%n", &a, &b, &c, &n) == 3 && n > 0 && s[n] == '\0' &&
++           a <= 999 && b <= 999 && c <= 999;
++}
++
++static int upd_read_installed_version(char out[16])
++{
++    out[0] = '\0';
++    int fd = open(SELF_UPDATE_PARAM_PATH, O_RDONLY);
++    if (fd < 0) return 0;
++    char buf[8192];
++    ssize_t n = read(fd, buf, sizeof buf - 1);
++    close(fd);
++    if (n <= 0) return 0;
++    buf[n] = '\0';
++    cJSON *root = cJSON_ParseWithLength(buf, (size_t)n + 1);
++    if (!root) return 0;
++    const cJSON *tid = cJSON_GetObjectItemCaseSensitive(root, "titleId");
++    const cJSON *cv = cJSON_GetObjectItemCaseSensitive(root, "contentVersion");
++    int ok = cJSON_IsString(tid) && tid->valuestring &&
++             strcmp(tid->valuestring, SELF_UPDATE_TITLE_ID) == 0 &&
++             cJSON_IsString(cv) && cv->valuestring &&
++             upd_valid_content_version(cv->valuestring);
++    if (ok) snprintf(out, 16, "%s", cv->valuestring);
++    cJSON_Delete(root);
++    return ok;
++}
++
++static int upd_helper_present(void)
++{
++    struct stat st;
++    return stat(SELF_UPDATE_HELPER_PATH, &st) == 0 && S_ISREG(st.st_mode) &&
++           st.st_size > 0 && st.st_size <= (4 * 1024 * 1024);
++}
++
++static int upd_poll_fd(int fd, short events, int timeout_ms, int check_cancel)
++{
++    int64_t deadline = upd_now_ms() + timeout_ms;
++    for (;;) {
++        if (check_cancel && upd_is_cancelled()) return -2;
++        int64_t now = upd_now_ms();
++        if (now >= deadline) return -1;
++        int wait = (int)(deadline - now);
++        if (check_cancel && wait > 100) wait = 100;
++        struct pollfd pfd = {fd, events, 0};
++        int rc = poll(&pfd, 1, wait);
++        if (rc > 0) return 0;
++        if (rc < 0 && errno != EINTR) return -1;
++    }
++}
++
++static int upd_send_all(int fd, const void *data, size_t len, int timeout_ms, int check_cancel)
++{
++    const uint8_t *p = (const uint8_t *)data;
++    size_t sent = 0;
++    while (sent < len) {
++        int prc = upd_poll_fd(fd, POLLOUT, timeout_ms, check_cancel);
++        if (prc != 0) return prc;
++        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
++        if (n > 0) sent += (size_t)n;
++        else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
++        else return -1;
++    }
++    return 0;
++}
++
++static int upd_recv_line(int fd, char *out, size_t cap, int timeout_ms, int check_cancel)
++{
++    size_t n = 0;
++    for (;;) {
++        int prc = upd_poll_fd(fd, POLLIN, timeout_ms, check_cancel);
++        if (prc != 0) return prc;
++        char c = 0;
++        ssize_t r = recv(fd, &c, 1, 0);
++        if (r == 1) {
++            if (c == '\n') {
++                out[n] = '\0';
++                return 0;
++            }
++            if (n + 1 >= cap || n >= SELF_UPDATE_LINE) return -1;
++            out[n++] = c;
++        } else if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
++            continue;
++        } else {
++            return -1;
++        }
++    }
++}
++
++static int upd_make_nonce(char out[33])
++{
++    static uint64_t seq = 0;
++    struct {
++        struct timespec mono;
++        struct timespec real;
++        pid_t pid;
++        uint64_t seq;
++        uintptr_t stack_addr;
++    } seed;
++    memset(&seed, 0, sizeof seed);
++    clock_gettime(CLOCK_MONOTONIC, &seed.mono);
++    clock_gettime(CLOCK_REALTIME, &seed.real);
++    seed.pid = getpid();
++    seed.seq = ++seq;
++    seed.stack_addr = (uintptr_t)&seed;
++
++    uint8_t digest[32];
++    unsigned int dlen = 0;
++    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
++    if (!ctx) return 0;
++    int ok = EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
++             EVP_DigestUpdate(ctx, &seed, sizeof seed) == 1 &&
++             EVP_DigestFinal_ex(ctx, digest, &dlen) == 1;
++    EVP_MD_CTX_free(ctx);
++    if (!ok) return 0;
++    static const char hex[] = "0123456789abcdef";
++    for (int i = 0; i < 16; ++i) {
++        out[i * 2] = hex[digest[i] >> 4];
++        out[i * 2 + 1] = hex[digest[i] & 15];
++    }
++    out[32] = '\0';
++    return 1;
++}
++
++static int upd_write_rendezvous(uint16_t port, const char nonce[33])
++{
++    char tmp[512];
++    snprintf(tmp, sizeof tmp, "%s.tmp", SELF_UPDATE_RENDEZVOUS_PATH);
++    /* Ensure parent directory exists under /data. */
++    char dir[512];
++    snprintf(dir, sizeof dir, "%s", SELF_UPDATE_RENDEZVOUS_PATH);
++    char *slash = strrchr(dir, '/');
++    if (slash && slash != dir) {
++        *slash = '\0';
++        (void)mkdir(dir, 0755);
++    }
++    unlink(tmp);
++    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
++    if (fd < 0) return 0;
++    char line[96];
++    int n = snprintf(line, sizeof line, "%u %s\n", (unsigned)port, nonce);
++    int ok = n > 0 && write(fd, line, (size_t)n) == n && fsync(fd) == 0;
++    ok = close(fd) == 0 && ok;
++    ok = ok && rename(tmp, SELF_UPDATE_RENDEZVOUS_PATH) == 0;
++    if (!ok) unlink(tmp);
++    return ok;
++}
++
++static int upd_send_helper_to_loader(void)
++{
++    int pfd = open(SELF_UPDATE_HELPER_PATH, O_RDONLY);
++    if (pfd < 0) return -1;
++    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
++    if (fd < 0) {
++        close(pfd);
++        return -1;
++    }
++    struct sockaddr_in addr;
++    memset(&addr, 0, sizeof addr);
++#ifdef __FreeBSD__
++    addr.sin_len = sizeof addr;
++#endif
++    addr.sin_family = AF_INET;
++    addr.sin_port = htons((uint16_t)SELF_UPDATE_LOADER_PORT);
++    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++
++    int ok = 1;
++    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) { /* connect-ok: nonblocking loopback, bounded poll below */
++        if (errno != EINPROGRESS || upd_poll_fd(fd, POLLOUT, 5000, 1) != 0) {
++            ok = 0;
++        } else {
++            int soerr = 0;
++            socklen_t slen = sizeof soerr;
++            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0)
++                ok = 0;
++        }
++    }
++    if (ok) {
++        uint8_t *buf = (uint8_t *)malloc(SELF_UPDATE_CHUNK);
++        if (!buf) {
++            ok = 0;
++        } else {
++            for (;;) {
++                ssize_t r = read(pfd, buf, SELF_UPDATE_CHUNK);
++                if (r < 0 && errno == EINTR) continue;
++                if (r == 0) break;
++                if (r < 0 || upd_send_all(fd, buf, (size_t)r, 15000, 1) != 0) {
++                    ok = 0;
++                    break;
++                }
++            }
++            free(buf);
++        }
++    }
++    close(pfd);
++    if (ok) {
++        /* Half-close so both pre-v0.21 (EOF-reading) and newer ELF loaders start the helper. */
++        (void)shutdown(fd, SHUT_WR);
++    }
++    close(fd);
++    return ok ? 0 : -1;
++}
++
++static int upd_open_helper_channel(int *out_fd, char *err, size_t err_cap)
++{
++    *out_fd = -1;
++    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
++    if (lfd < 0) {
++        snprintf(err, err_cap, "Could not open local update socket");
++        return -1;
++    }
++    struct sockaddr_in addr;
++    memset(&addr, 0, sizeof addr);
++#ifdef __FreeBSD__
++    addr.sin_len = sizeof addr;
++#endif
++    addr.sin_family = AF_INET;
++    addr.sin_port = htons(0);
++    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    socklen_t alen = sizeof addr;
++    if (bind(lfd, (struct sockaddr *)&addr, sizeof addr) != 0 ||
++        getsockname(lfd, (struct sockaddr *)&addr, &alen) != 0 ||
++        listen(lfd, 1) != 0) {
++        close(lfd);
++        snprintf(err, err_cap, "Could not listen for update helper");
++        return -1;
++    }
++    uint16_t port = ntohs(addr.sin_port);
++    char nonce[33];
++    if (!upd_make_nonce(nonce) || !upd_write_rendezvous(port, nonce)) {
++        close(lfd);
++        snprintf(err, err_cap, "Could not prepare update helper handshake");
++        return -1;
++    }
++    if (upd_send_helper_to_loader() != 0) {
++        unlink(SELF_UPDATE_RENDEZVOUS_PATH);
++        close(lfd);
++        snprintf(err, err_cap, "No ELF loader answered on port %d", SELF_UPDATE_LOADER_PORT);
++        return -1;
++    }
++
++    int64_t deadline = upd_now_ms() + 15000;
++    int cfd = -1;
++    while (upd_now_ms() < deadline) {
++        int prc = upd_poll_fd(lfd, POLLIN, (int)(deadline - upd_now_ms()), 1);
++        if (prc == -2) {
++            unlink(SELF_UPDATE_RENDEZVOUS_PATH);
++            close(lfd);
++            snprintf(err, err_cap, "Cancelled");
++            return -2;
++        }
++        if (prc != 0) break;
++        cfd = accept(lfd, NULL, NULL);
++        if (cfd < 0) continue;
++        int flags = fcntl(cfd, F_GETFL, 0);
++        if (flags >= 0) (void)fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
++        char line[96];
++        char want[96];
++        snprintf(want, sizeof want, "HELLO %s", nonce);
++        if (upd_recv_line(cfd, line, sizeof line, 5000, 1) == 0 && strcmp(line, want) == 0) {
++            break;
++        }
++        close(cfd);
++        cfd = -1;
++    }
++    unlink(SELF_UPDATE_RENDEZVOUS_PATH);
++    close(lfd);
++    if (cfd < 0) {
++        snprintf(err, err_cap, "The update helper did not connect back");
++        return -1;
++    }
++    *out_fd = cfd;
++    return 0;
++}
++
++typedef struct {
++    int fd;
++    EVP_MD_CTX *md;
++    uint64_t sent;
++    uint64_t limit;
++    int failed;
++} upd_stream_t;
++
++static int upd_stream_chunk(upd_stream_t *st, const void *data, size_t len)
++{
++    if (len == 0) return 0;
++    if (upd_is_cancelled()) {
++        st->failed = -2;
++        return -2;
++    }
++    if (len > SELF_UPDATE_PIECE || len > st->limit - st->sent) {
++        st->failed = -1;
++        return -1;
++    }
++    uint8_t hdr[4] = {
++        (uint8_t)(len & 0xffu),
++        (uint8_t)((len >> 8) & 0xffu),
++        (uint8_t)((len >> 16) & 0xffu),
++        (uint8_t)((len >> 24) & 0xffu)
++    };
++    if (upd_send_all(st->fd, hdr, 4, 60000, 1) != 0 ||
++        upd_send_all(st->fd, data, len, 60000, 1) != 0) {
++        st->failed = upd_is_cancelled() ? -2 : -1;
++        return st->failed;
++    }
++    if (EVP_DigestUpdate(st->md, data, len) != 1) {
++        st->failed = -1;
++        return -1;
++    }
++    st->sent += len;
++    upd_set_state("downloading", st->sent, st->limit, NULL);
++    return 0;
++}
++
++#ifndef SELF_UPDATE_HOST_TEST
++static int upd_avio_interrupt(void *opaque)
++{
++    (void)opaque;
++    return upd_is_cancelled();
++}
++
++static int upd_download_to_helper(const char *url, upd_stream_t *st, char *err, size_t err_cap)
++{
++    AVDictionary *opts = NULL;
++    av_dict_set(&opts, "protocol_whitelist", "https,tls,tcp", 0);
++    av_dict_set(&opts, "timeout", "15000000", 0);
++    av_dict_set(&opts, "rw_timeout", "30000000", 0);
++    av_dict_set(&opts, "seekable", "0", 0);
++    av_dict_set(&opts, "reconnect", "0", 0);
++    av_dict_set(&opts, "user_agent", "Nuvio-Pro-PS5-Updater", 0);
++    AVIOInterruptCB icb = {upd_avio_interrupt, NULL};
++    AVIOContext *io = NULL;
++    int rc = avio_open2(&io, url, AVIO_FLAG_READ, &icb, &opts);
++    av_dict_free(&opts);
++    if (rc < 0) {
++        if (upd_is_cancelled()) {
++            snprintf(err, err_cap, "Cancelled");
++            return -2;
++        }
++        snprintf(err, err_cap, "Could not download release package");
++        return -1;
++    }
++    uint8_t *buf = (uint8_t *)malloc(SELF_UPDATE_CHUNK);
++    if (!buf) {
++        avio_closep(&io);
++        snprintf(err, err_cap, "Out of memory during download");
++        return -1;
++    }
++    int ok = 0;
++    for (;;) {
++        int n = avio_read(io, buf, (int)SELF_UPDATE_CHUNK);
++        if (n == AVERROR_EOF || n == 0) break;
++        if (n < 0) {
++            ok = upd_is_cancelled() ? -2 : -1;
++            snprintf(err, err_cap, ok == -2 ? "Cancelled" : "Download interrupted");
++            break;
++        }
++        int crc = upd_stream_chunk(st, buf, (size_t)n);
++        if (crc != 0) {
++            ok = crc;
++            snprintf(err, err_cap, crc == -2 ? "Cancelled" : "Could not send download to helper");
++            break;
++        }
++    }
++    free(buf);
++    avio_closep(&io);
++    return ok;
++}
++#else
++static int upd_host_download_to_helper(const char *url, upd_stream_t *st, char *err, size_t err_cap);
++#define upd_download_to_helper upd_host_download_to_helper
++#endif
++
++static int upd_digest_matches(const uint8_t digest[32], const char *want_hex)
++{
++    static const char hex[] = "0123456789abcdef";
++    for (int i = 0; i < 32; ++i) {
++        if (tolower((unsigned char)want_hex[i * 2]) != hex[digest[i] >> 4] ||
++            tolower((unsigned char)want_hex[i * 2 + 1]) != hex[digest[i] & 15])
++            return 0;
++    }
++    return 1;
++}
++
++static void *upd_worker(void *arg)
++{
++    (void)arg;
++    upd_job_req_t req;
++    pthread_mutex_lock(&s_upd_mx);
++    req = s_upd_req;
++    pthread_mutex_unlock(&s_upd_mx);
++
++    char err[192] = {0};
++    int fd = -1;
++    EVP_MD_CTX *md = NULL;
++    upd_set_state("starting", 0, req.size, NULL);
++
++    int orc = upd_open_helper_channel(&fd, err, sizeof err);
++    if (orc != 0) {
++        upd_set_state(orc == -2 ? "cancelled" : "failed", 0, req.size, orc == -2 ? NULL : err);
++        goto finish;
++    }
++
++    char header[1024];
++    const char *avail = req.content_version[0] ? req.content_version : "*";
++    int hn = snprintf(header, sizeof header,
++                      "%s\nupdate\n%s\n%s\n%s\n%llu\n%s\n%s\n%s\n",
++                      SELF_UPDATE_MAGIC, SELF_UPDATE_TITLE_ID, req.installed_version,
++                      avail, (unsigned long long)req.size, req.sha256,
++                      SELF_UPDATE_APP_NAME, req.version);
++    if (hn <= 0 || (size_t)hn >= sizeof header ||
++        upd_send_all(fd, header, (size_t)hn, 15000, 1) != 0) {
++        upd_set_state(upd_is_cancelled() ? "cancelled" : "failed", 0, req.size,
++                      upd_is_cancelled() ? NULL : "Could not send request to update helper");
++        goto finish;
++    }
++
++    char line[SELF_UPDATE_LINE + 2];
++    int rrc = upd_recv_line(fd, line, sizeof line, 30000, 1);
++    if (rrc != 0) {
++        upd_set_state(rrc == -2 ? "cancelled" : "failed", 0, req.size,
++                      rrc == -2 ? NULL : "Update helper did not respond");
++        goto finish;
++    }
++    if (strncmp(line, "fail ", 5) == 0) {
++        upd_set_state("failed", 0, req.size, line + 5);
++        goto finish;
++    }
++    if (strcmp(line, "ready") != 0) {
++        upd_set_state("failed", 0, req.size, "Unexpected response from update helper");
++        goto finish;
++    }
++
++    md = EVP_MD_CTX_new();
++    if (!md || EVP_DigestInit_ex(md, EVP_sha256(), NULL) != 1) {
++        upd_set_state("failed", 0, req.size, "Could not initialize SHA-256");
++        goto finish;
++    }
++
++    upd_set_state("downloading", 0, req.size, NULL);
++    upd_stream_t stream = {fd, md, 0, req.size, 0};
++    int drc = upd_download_to_helper(req.url, &stream, err, sizeof err);
++    if (drc != 0) {
++        upd_set_state(drc == -2 ? "cancelled" : "failed", stream.sent, req.size,
++                      drc == -2 ? NULL : err);
++        goto finish;
++    }
++    uint8_t zero[4] = {0, 0, 0, 0};
++    if (upd_send_all(fd, zero, 4, 30000, 1) != 0) {
++        upd_set_state(upd_is_cancelled() ? "cancelled" : "failed", stream.sent, req.size,
++                      upd_is_cancelled() ? NULL : "Could not finish transfer to helper");
++        goto finish;
++    }
++
++    uint8_t digest[32];
++    unsigned int dlen = 0;
++    if (stream.sent != req.size ||
++        EVP_DigestFinal_ex(md, digest, &dlen) != 1 ||
++        !upd_digest_matches(digest, req.sha256)) {
++        upd_set_state("failed", stream.sent, req.size,
++                      "Downloaded file did not match release checksum");
++        goto finish;
++    }
++
++    upd_set_state("unpacking", 0, 0, NULL);
++    for (;;) {
++        int lrc = upd_recv_line(fd, line, sizeof line, 60000, 1);
++        if (lrc == -2) {
++            (void)upd_send_all(fd, "cancel\n", 7, 2000, 0);
++            upd_set_state("cancelled", 0, 0, NULL);
++            goto finish;
++        }
++        if (lrc != 0) {
++            upd_set_state("failed", 0, 0, "Lost connection to update helper while unpacking");
++            goto finish;
++        }
++        if (strncmp(line, "p ", 2) == 0) {
++            unsigned long long u_done = 0, u_total = 0;
++            if (sscanf(line + 2, "%llu %llu", &u_done, &u_total) == 2)
++                upd_set_state("unpacking", (uint64_t)u_done, (uint64_t)u_total, NULL);
++            continue;
++        }
++        if (strncmp(line, "fail ", 5) == 0) {
++            upd_set_state("failed", 0, 0, line + 5);
++            goto finish;
++        }
++        if (strcmp(line, "staged") == 0) {
++            break;
++        }
++    }
++
++    upd_set_state("ready", 1, 1, NULL);
++    for (;;) {
++        pthread_mutex_lock(&s_upd_mx);
++        int do_cancel = s_upd_cancel;
++        int do_apply = s_upd_apply_req;
++        pthread_mutex_unlock(&s_upd_mx);
++        if (do_cancel) {
++            (void)upd_send_all(fd, "cancel\n", 7, 2000, 0);
++            upd_set_state("cancelled", 0, 0, NULL);
++            goto finish;
++        }
++        if (do_apply) break;
++        struct timespec ts = {0, 50000000L};
++        nanosleep(&ts, NULL);
++    }
++
++    if (upd_send_all(fd, "apply\n", 6, 5000, 0) != 0 ||
++        upd_recv_line(fd, line, sizeof line, 10000, 0) != 0 ||
++        strcmp(line, "applying") != 0) {
++        upd_set_state("failed", 0, 0, "Update helper refused to apply staged files");
++        goto finish;
++    }
++
++    pthread_mutex_lock(&s_upd_mx);
++    s_upd_phase = "applying";
++    s_upd_exit_requested = 1;
++    pthread_mutex_unlock(&s_upd_mx);
++
++finish:
++    if (md) EVP_MD_CTX_free(md);
++    if (fd >= 0) close(fd);
++    pthread_mutex_lock(&s_upd_mx);
++    s_upd_active = 0;
++    pthread_mutex_unlock(&s_upd_mx);
++    return NULL;
++}
++
++static void upd_escape_json(const char *src, char *out, size_t cap)
++{
++    size_t n = 0;
++    for (size_t i = 0; src && src[i] && n + 2 < cap; ++i) {
++        unsigned char c = (unsigned char)src[i];
++        if (c == '"' || c == '\\') {
++            if (n + 3 >= cap) break;
++            out[n++] = '\\';
++            out[n++] = (char)c;
++        } else if (c >= 0x20 && c < 0x7f) {
++            out[n++] = (char)c;
++        }
++    }
++    out[n] = '\0';
++}
++
++static int upd_build_status_json(char *out, size_t cap)
++{
++    pthread_mutex_lock(&s_upd_mx);
++    const char *phase = s_upd_phase;
++    uint64_t done = s_upd_done;
++    uint64_t total = s_upd_total;
++    char err_copy[192];
++    snprintf(err_copy, sizeof err_copy, "%s", s_upd_error);
++    pthread_mutex_unlock(&s_upd_mx);
++
++    char esc[384];
++    upd_escape_json(err_copy, esc, sizeof esc);
++    int pct = -1;
++    if (total > 0) {
++        uint64_t clamped = done > total ? total : done;
++        pct = (int)((clamped * 100u) / total);
++    }
++    if (pct >= 0) {
++        return snprintf(out, cap,
++                        "{\"phase\":\"%s\",\"done\":%llu,\"total\":%llu,\"percent\":%d,\"error\":\"%s\"}",
++                        phase, (unsigned long long)done, (unsigned long long)total, pct, esc);
++    }
++    return snprintf(out, cap,
++                    "{\"phase\":\"%s\",\"done\":%llu,\"total\":%llu,\"percent\":null,\"error\":\"%s\"}",
++                    phase, (unsigned long long)done, (unsigned long long)total, esc);
++}
++
++static int upd_start_request(const char *body, size_t body_len, char *err, size_t err_cap)
++{
++    cJSON *root = body && body_len ? cJSON_ParseWithLength(body, body_len) : NULL;
++    if (!root || !cJSON_IsObject(root)) {
++        cJSON_Delete(root);
++        snprintf(err, err_cap, "Invalid update request");
++        return 400;
++    }
++    const cJSON *url = cJSON_GetObjectItemCaseSensitive(root, "url");
++    const cJSON *sha = cJSON_GetObjectItemCaseSensitive(root, "sha256");
++    const cJSON *sz = cJSON_GetObjectItemCaseSensitive(root, "size");
++    const cJSON *ver = cJSON_GetObjectItemCaseSensitive(root, "version");
++    const cJSON *cv = cJSON_GetObjectItemCaseSensitive(root, "contentVersion");
++
++    upd_job_req_t req;
++    memset(&req, 0, sizeof req);
++    if (!cJSON_IsString(url) || !upd_valid_url(url->valuestring)) {
++        cJSON_Delete(root);
++        snprintf(err, err_cap, "Untrusted update package address");
++        return 400;
++    }
++    if (!cJSON_IsString(sha) || !upd_valid_hex64(sha->valuestring)) {
++        cJSON_Delete(root);
++        snprintf(err, err_cap, "Release has no valid SHA-256 checksum");
++        return 400;
++    }
++    if (!cJSON_IsNumber(sz) || sz->valuedouble < (double)SELF_UPDATE_MIN_BYTES ||
++        sz->valuedouble > (double)SELF_UPDATE_MAX_ARCHIVE) {
++        cJSON_Delete(root);
++        snprintf(err, err_cap, "Release package size is out of bounds");
++        return 400;
++    }
++    int ver_valid = cJSON_IsString(ver) && ver->valuestring[0] &&
++                    strlen(ver->valuestring) < sizeof req.version;
++    for (size_t i = 0; ver_valid && ver->valuestring[i]; ++i) {
++        unsigned char c = (unsigned char)ver->valuestring[i];
++        if (c < 0x20 || c >= 0x7f) ver_valid = 0;
++    }
++    if (!ver_valid) {
++        cJSON_Delete(root);
++        snprintf(err, err_cap, "Release version label is invalid");
++        return 400;
++    }
++    if (cJSON_IsString(cv) && cv->valuestring[0]) {
++        if (!upd_valid_content_version(cv->valuestring)) {
++            cJSON_Delete(root);
++            snprintf(err, err_cap, "Invalid contentVersion");
++            return 400;
++        }
++        snprintf(req.content_version, sizeof req.content_version, "%s", cv->valuestring);
++    }
++    snprintf(req.url, sizeof req.url, "%s", url->valuestring);
++    snprintf(req.sha256, sizeof req.sha256, "%s", sha->valuestring);
++    snprintf(req.version, sizeof req.version, "%s", ver->valuestring);
++    req.size = (uint64_t)sz->valuedouble;
++    cJSON_Delete(root);
++
++    if (!upd_helper_present() || !upd_read_installed_version(req.installed_version)) {
++        snprintf(err, err_cap, "In-app self-update is not available in this build");
++        return 409;
++    }
++
++    pthread_mutex_lock(&s_upd_mx);
++    if (s_upd_blocked) {
++        pthread_mutex_unlock(&s_upd_mx);
++        snprintf(err, err_cap, "Stop playback before installing an update");
++        return 409;
++    }
++    if (s_upd_active) {
++        pthread_mutex_unlock(&s_upd_mx);
++        snprintf(err, err_cap, "An update is already in progress");
++        return 409;
++    }
++    s_upd_req = req;
++    s_upd_active = 1;
++    s_upd_cancel = 0;
++    s_upd_apply_req = 0;
++    s_upd_exit_requested = 0;
++    s_upd_phase = "starting";
++    s_upd_done = 0;
++    s_upd_total = req.size;
++    s_upd_error[0] = '\0';
++    pthread_mutex_unlock(&s_upd_mx);
++
++    pthread_t th;
++    if (pthread_create(&th, NULL, upd_worker, NULL) != 0) {
++        pthread_mutex_lock(&s_upd_mx);
++        s_upd_active = 0;
++        s_upd_phase = "failed";
++        snprintf(s_upd_error, sizeof s_upd_error, "Could not start update worker");
++        pthread_mutex_unlock(&s_upd_mx);
++        snprintf(err, err_cap, "Could not start update worker");
++        return 500;
++    }
++    pthread_detach(th);
++    return 200;
++}
++
++#ifndef SELF_UPDATE_HOST_TEST
++static void serve_self_update(int fd, const char *method, const char *path,
++                              char *req, size_t got, size_t hl)
++{
++    if (strcmp(path, "/evo/update/capabilities") == 0) {
++        if (strcmp(method, "GET") != 0) {
++            respond(fd, "405 Method Not Allowed", "application/json", "{}", 2);
++            return;
++        }
++        char ver[16] = {0};
++        int supported = upd_helper_present() && upd_read_installed_version(ver);
++        char out[256];
++        int n = snprintf(out, sizeof out,
++                         "{\"supported\":%s,\"installedContentVersion\":\"%s\",\"titleId\":\"%s\"}",
++                         supported ? "true" : "false", ver, SELF_UPDATE_TITLE_ID);
++        respond(fd, "200 OK", "application/json", out, (size_t)n);
++        return;
++    }
++    if (strcmp(path, "/evo/update/status") == 0) {
++        if (strcmp(method, "GET") != 0) {
++            respond(fd, "405 Method Not Allowed", "application/json", "{}", 2);
++            return;
++        }
++        char out[640];
++        int n = upd_build_status_json(out, sizeof out);
++        respond(fd, "200 OK", "application/json", out, (size_t)n);
++        return;
++    }
++    if (strcmp(path, "/evo/update/start") == 0) {
++        if (strcmp(method, "POST") != 0) {
++            respond(fd, "405 Method Not Allowed", "application/json", "{}", 2);
++            return;
++        }
++        char length[32];
++        long size = header_value(req, hl, "Content-Length", length, sizeof length) ? parse_long(length) : -1;
++        if (size < 2 || size > 4096) {
++            respond(fd, "400 Bad Request", "application/json",
++                    "{\"ok\":false,\"error\":\"Invalid update request size\"}", 52);
++            return;
++        }
++        char body[4097];
++        size_t have = got > hl ? got - hl : 0;
++        if (have > (size_t)size) have = (size_t)size;
++        if (have) memcpy(body, req + hl, have);
++        while (have < (size_t)size) {
++            ssize_t r = recv(fd, body + have, (size_t)size - have, 0);
++            if (r <= 0) break;
++            have += (size_t)r;
++        }
++        body[have] = '\0';
++        char err[192] = {0};
++        int status = have == (size_t)size ? upd_start_request(body, have, err, sizeof err) : 400;
++        if (status == 200) {
++            char out[640];
++            int n = upd_build_status_json(out, sizeof out);
++            respond(fd, "200 OK", "application/json", out, (size_t)n);
++        } else {
++            char esc[384], out[512];
++            upd_escape_json(err[0] ? err : "Incomplete update request", esc, sizeof esc);
++            int n = snprintf(out, sizeof out, "{\"ok\":false,\"error\":\"%s\"}", esc);
++            respond(fd, status == 409 ? "409 Conflict" :
++                        status == 400 ? "400 Bad Request" : "500 Internal Server Error",
++                    "application/json", out, (size_t)n);
++        }
++        return;
++    }
++    if (strcmp(path, "/evo/update/cancel") == 0) {
++        if (strcmp(method, "POST") != 0) {
++            respond(fd, "405 Method Not Allowed", "application/json", "{}", 2);
++            return;
++        }
++        pthread_mutex_lock(&s_upd_mx);
++        if (s_upd_active && strcmp(s_upd_phase, "applying") != 0) s_upd_cancel = 1;
++        pthread_mutex_unlock(&s_upd_mx);
++        char out[640];
++        int n = upd_build_status_json(out, sizeof out);
++        respond(fd, "200 OK", "application/json", out, (size_t)n);
++        return;
++    }
++    if (strcmp(path, "/evo/update/apply") == 0) {
++        if (strcmp(method, "POST") != 0) {
++            respond(fd, "405 Method Not Allowed", "application/json", "{}", 2);
++            return;
++        }
++        pthread_mutex_lock(&s_upd_mx);
++        int ok = s_upd_active && strcmp(s_upd_phase, "ready") == 0;
++        if (ok) s_upd_apply_req = 1;
++        pthread_mutex_unlock(&s_upd_mx);
++        if (ok) {
++            respond(fd, "200 OK", "application/json", "{\"ok\":true,\"phase\":\"applying\"}", 31);
++        } else {
++            respond(fd, "409 Conflict", "application/json",
++                    "{\"ok\":false,\"error\":\"Update is not staged and ready to apply\"}", 64);
++        }
++        return;
++    }
++    respond(fd, "404 Not Found", "application/json", "{}", 2);
++}
++
++void evo_webui_update_set_blocked(int blocked)
++{
++    pthread_mutex_lock(&s_upd_mx);
++    s_upd_blocked = blocked ? 1 : 0;
++    if (blocked && s_upd_active && strcmp(s_upd_phase, "applying") != 0) s_upd_cancel = 1;
++    pthread_mutex_unlock(&s_upd_mx);
++}
++
++int evo_webui_take_update_exit(void)
++{
++    pthread_mutex_lock(&s_upd_mx);
++    int take = s_upd_exit_requested;
++    s_upd_exit_requested = 0;
++    pthread_mutex_unlock(&s_upd_mx);
++    return take;
++}
++#endif
++
  static void serve_evo(int fd, const char *path)
  {
 +    if (!strncmp(path, "/evo/skip-metadata?", 19)) {
@@ -4022,12 +6427,14 @@
          pthread_mutex_unlock(&s_mx);
          respond(fd, "200 OK", "application/javascript", k_hook_js, sizeof k_hook_js - 1);
 +    } else if (!strcmp(path, "/evo/controller")) {
-+        char body[160];
++        char body[224];
 +        pthread_mutex_lock(&s_mx);
-+        int n = snprintf(body, sizeof body, "{\"options\":%u,\"menu\":%u,\"navigation\":%u,\"direction\":%d,\"keyboard\":%u,\"shortcut\":%d}",
++        int n = snprintf(body, sizeof body, "{\"options\":%u,\"menu\":%u,\"navigation\":%u,\"direction\":%d,\"keyboard\":%u,\"shortcut\":%d,\"remote\":%u,\"remoteMenu\":%u}",
 +                         (unsigned)s_controller_options, (unsigned)s_controller_menu,
 +                         (unsigned)s_controller_navigation, s_controller_direction,
-+                         (unsigned)s_controller_keyboard, s_controller_shortcut);
++                         (unsigned)s_controller_keyboard, s_controller_shortcut,
++                         (unsigned)nuvio_remote_glyphs(),
++                         (unsigned)nuvio_remote_menu_seen());
 +        pthread_mutex_unlock(&s_mx);
 +        respond(fd, "200 OK", "application/json", body, (size_t)n);
      } else if (!strncmp(path, "/evo/close", 10)) {
@@ -4044,7 +6451,7 @@
          pthread_mutex_unlock(&s_mx);
          respond(fd, "204 No Content", "text/plain", "", 0);
      } else if (!strncmp(path, "/evo/log", 8)) {
-@@ -810,6 +1823,12 @@
+@@ -810,6 +2751,12 @@
          query_param(path, "url", raw, sizeof raw);
          query_param(path, "title", title, sizeof title);
          query_param(path, "return", ret, sizeof ret);
@@ -4057,7 +6464,7 @@
          to_upstream(raw, url, sizeof url);
          tlog("handoff: title='%s'", title);
          tlog("handoff: url=%.200s", url);
-@@ -818,6 +1837,14 @@
+@@ -818,6 +2765,14 @@
          snprintf(s_h_url, sizeof s_h_url, "%s", url);
          snprintf(s_h_title, sizeof s_h_title, "%s", title);
          snprintf(s_h_return, sizeof s_h_return, "%s", ret);
@@ -4068,28 +6475,194 @@
 +        presentation_handoff(s_h_progress_session);
 +        subtitles_handoff(s_h_progress_session);
 +        tlog("handoff: session=%s start=%.3f", s_h_progress_session[0] ? "set" : "empty", seconds);
-+        if (url[0]) speedtest_suspend();
++        if (url[0]) { speedtest_suspend(); evo_webui_update_set_blocked(1); }
          s_handoff_ready = url[0] != 0;
          pthread_mutex_unlock(&s_mx);
          static const char body[] =
-@@ -865,6 +1892,10 @@
-         if (have == (size_t)n) {
-             pthread_mutex_lock(&s_store_mx);
-             FILE *f = fopen(path, "wb");
-+            if (!f) {
-+                evo_mkdir(evo_data_path("webui"));
-+                f = fopen(path, "wb");
-+            }
-             if (f) {
-                 ok = fwrite(b, 1, have, f) == have;
-                 fclose(f);
-@@ -1209,13 +2240,29 @@
+@@ -829,20 +2784,87 @@
+     }
+ }
+ 
+-/* GET /evo/storage: the saved copy ("{}" when there is none). POST: replace
+- * it with the request body. Written in place - the app module has no rename()
+- * guarantee - under s_store_mx; a torn file only costs a JSON parse failure,
+- * which the hook ignores. */
++/* GET /evo/storage: validated saved copy ("{}" only on genuine ENOENT of both
++ * primary and .bak). POST: validate JSON object and write .bak with fsync before
++ * primary, so a Rest Mode / teardown interruption never leaves a torn-only file. */
++static int storage_is_valid_json_object(const char *buf, size_t len)
++{
++    if (!buf || !len || len > STORE_MAX) return 0;
++    cJSON *root = cJSON_ParseWithLength(buf, len);
++    int ok = root != NULL && cJSON_IsObject(root);
++    cJSON_Delete(root);
++    return ok;
++}
++
++static int storage_write_file(const char *p, const char *buf, size_t len)
++{
++    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0666);
++    if (fd < 0) return 0;
++    size_t done = 0;
++    int ok = 1;
++    while (done < len) {
++        ssize_t w = write(fd, buf + done, len - done);
++        if (w < 0 && errno == EINTR) continue;
++        if (w <= 0) { ok = 0; break; }
++        done += (size_t)w;
++    }
++    if (ok && fsync(fd) != 0) ok = 0;
++    if (close(fd) != 0) ok = 0;
++    return ok;
++}
++
++static int storage_read_valid(const char *p, char **out_buf, size_t *out_len, int *out_missing)
++{
++    *out_buf = NULL;
++    *out_len = 0;
++    *out_missing = 0;
++    FILE *f = fopen(p, "rb");
++    if (!f) {
++        *out_missing = (errno == ENOENT);
++        return 0;
++    }
++    size_t cap = 65536, n = 0;
++    char *b = malloc(cap);
++    int io_err = (b == NULL);
++    while (b) {
++        if (n == cap) {
++            if (cap >= STORE_MAX) { io_err = 1; break; }
++            size_t next_cap = cap * 2;
++            if (next_cap > STORE_MAX) next_cap = STORE_MAX;
++            char *nb = realloc(b, next_cap);
++            if (!nb) { io_err = 1; break; }
++            b = nb;
++            cap = next_cap;
++        }
++        size_t r = fread(b + n, 1, cap - n, f);
++        if (r == 0) {
++            if (ferror(f)) io_err = 1;
++            break;
++        }
++        n += r;
++    }
++    if (!io_err && n == STORE_MAX && fgetc(f) != EOF) io_err = 1;
++    fclose(f);
++    if (!io_err && n > 0 && storage_is_valid_json_object(b, n)) {
++        *out_buf = b;
++        *out_len = n;
++        return 1;
++    }
++    free(b);
++    return 0;
++}
++
+ static void serve_storage(int fd, const char *method, char *req, size_t got, size_t hl)
+ {
+-    char path[512];
++    char path[512], bak[520];
+     pthread_mutex_lock(&s_store_mx);
+     snprintf(path, sizeof path, "%s", s_store_path);
+     pthread_mutex_unlock(&s_store_mx);
+     if (!path[0]) {
+-        respond(fd, "200 OK", "application/json", "{}", 2);
++        respond(fd, "503 Service Unavailable", "text/plain", "storage not ready", 17);
+         return;
+     }
++    snprintf(bak, sizeof bak, "%s.bak", path);
+ 
+     if (!strcmp(method, "POST")) {
+         char cl[32];
+@@ -858,52 +2880,51 @@
+         memcpy(b, req + hl, have);
+         while (have < (size_t)n) {
+             ssize_t r = recv(fd, b + have, (size_t)n - have, 0);
++            if (r < 0 && errno == EINTR) continue;
+             if (r <= 0) break;
+             have += (size_t)r;
+         }
++        if (have != (size_t)n) {
++            free(b);
++            tlog("storage: short POST (%zu/%ld)", have, n);
++            respond(fd, "500 Internal Server Error", "text/plain", "", 0);
++            return;
++        }
++        if (!storage_is_valid_json_object(b, have)) {
++            free(b);
++            tlog("storage: rejected invalid JSON (%ld bytes)", n);
++            respond(fd, "400 Bad Request", "text/plain", "invalid json", 12);
++            return;
++        }
+         int ok = 0;
+-        if (have == (size_t)n) {
+-            pthread_mutex_lock(&s_store_mx);
+-            FILE *f = fopen(path, "wb");
+-            if (f) {
+-                ok = fwrite(b, 1, have, f) == have;
+-                fclose(f);
+-            }
+-            pthread_mutex_unlock(&s_store_mx);
+-        }
++        pthread_mutex_lock(&s_store_mx);
++        evo_mkdir(evo_data_path("webui"));
++        if (storage_write_file(bak, b, have))
++            ok = storage_write_file(path, b, have);
++        pthread_mutex_unlock(&s_store_mx);
+         free(b);
+         tlog("storage: saved %ld bytes -> %s", n, ok ? "ok" : "FAILED");
+         respond(fd, ok ? "204 No Content" : "500 Internal Server Error", "text/plain", "", 0);
+         return;
+     }
+ 
+-    pthread_mutex_lock(&s_store_mx);
+-    FILE *f = fopen(path, "rb");
+     char *b = NULL;
+     size_t n = 0;
+-    if (f) {
+-        size_t cap = 65536;
+-        b = malloc(cap);
+-        while (b) {
+-            if (n == cap) {
+-                if (cap >= STORE_MAX) break;
+-                char *nb = realloc(b, cap * 2);
+-                if (!nb) break;
+-                b = nb;
+-                cap *= 2;
+-            }
+-            size_t r = fread(b + n, 1, cap - n, f);
+-            if (r == 0) break;
+-            n += r;
+-        }
+-        fclose(f);
++    int primary_missing = 0, bak_missing = 0, from_backup = 0;
++    pthread_mutex_lock(&s_store_mx);
++    if (!storage_read_valid(path, &b, &n, &primary_missing)) {
++        if (storage_read_valid(bak, &b, &n, &bak_missing))
++            from_backup = 1;
+     }
+     pthread_mutex_unlock(&s_store_mx);
+     if (b && n) {
+         respond(fd, "200 OK", "application/json", b, n);
+-        tlog("storage: restored %zu bytes", n);
++        tlog("storage: restored %zu bytes%s", n, from_backup ? " (backup)" : "");
++    } else if (primary_missing && bak_missing) {
++        respond(fd, "200 OK", "application/json", "{}", 2);
+     } else {
+-        respond(fd, "200 OK", "application/json", "{}", 2);
++        tlog("storage: restore failed (primary_missing=%d bak_missing=%d)", primary_missing, bak_missing);
++        respond(fd, "500 Internal Server Error", "text/plain", "storage error", 13);
+     }
+     free(b);
+ }
+@@ -1209,13 +3230,31 @@
      if (req && read_head(fd, req, cap, &got, &hl) == 0) {
          char method[16] = "", path[4096] = "";
          sscanf(req, "%15s %4095s", method, path);
 -        if (!strncmp(path, "/evo/storage", 12))
 +        if (!strcmp(path, "/evo/subtitles"))
 +            serve_subtitles(fd, method, req, got, hl);
++        else if (!strncmp(path, "/evo/update/", 12))
++            serve_self_update(fd, method, path, req, got, hl);
 +        else if (!strncmp(path, "/evo/speedtest/", 15))
 +            serve_speedtest(fd, method, path);
 +        else if (!strcmp(path, "/evo/progress") || !strncmp(path, "/evo/progress?", 14)) {
@@ -4110,29 +6683,64 @@
 +            size_t tag_len = is_html_entry(path) ? hook_tag(tag, sizeof tag) : 0;
 +            int status = nuvio_local_ui_send(fd,
 +                nuvio_local_ui_root(), method, path, tag, tag_len);
-+            LOG("title-ui: response status=%d", status);
++            tlog("title-ui: response status=%d", status);
 +        } else
              proxy_request(fd, req, got, hl, method, path);
      }
      free(req);
-@@ -1227,8 +2274,14 @@
+@@ -1223,16 +3262,45 @@
+     return NULL;
+ }
+ 
++static void server_stop_listener(void);
++
+ static void *accept_thread(void *arg)
  {
      (void)arg;
      while (!s_srv_stop) {
 +        playback_progress_checkpoint();
 +        struct pollfd listener = {s_listen_fd, POLLIN, 0};
 +        int ready = poll(&listener, 1, 1000);
-+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
-+        if (ready < 0 || !(listener.revents & POLLIN)) break;
++        if (ready == 0) continue;
++        if (ready < 0) {
++            if (errno == EINTR || errno == EAGAIN) continue;
++            tlog("server: poll errno=%d - restarting", errno);
++            s_srv_dead = 1;
++            break;
++        }
++        if (listener.revents & (POLLERR | POLLHUP | POLLNVAL)) {
++            tlog("server: listener revents=0x%x - restarting", (unsigned)listener.revents);
++            s_srv_dead = 1;
++            break;
++        }
++        if (!(listener.revents & POLLIN)) continue;
          int c = accept(s_listen_fd, NULL, NULL);
          if (c >= 0 && s_srv_stop) { close(c); break; }
-+        if (c >= 0) LOG("server: connection accepted");
++        if (c >= 0) tlog("server: connection accepted");
          if (c < 0) {
              if (s_srv_stop) break;
-             if (errno == EINTR) continue;
-@@ -1250,8 +2303,20 @@
+-            if (errno == EINTR) continue;
+-            tlog("server: accept errno=%d - stopping", errno);
++            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK ||
++                errno == ECONNABORTED || errno == ECONNRESET ||
++                errno == ENETDOWN || errno == EPROTO)
++                continue;
++            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
++                tlog("server: accept transient errno=%d", errno);
++                struct timespec ts = {0, 50000000L};
++                nanosleep(&ts, NULL);
++                continue;
++            }
++            tlog("server: accept errno=%d - restarting", errno);
++            s_srv_dead = 1;
+             break;
+         }
+         pthread_t t;
+@@ -1249,9 +3317,22 @@
+ 
  static void server_start(void)
  {
++    if (s_srv_dead) server_stop_listener();
      if (s_listen_fd >= 0) return;
 +    if (!strcmp(s_hook_profile, "nuvio")) {
 +        LOG("bootstrap: promotion requested");
@@ -4152,7 +6760,7 @@
      int one = 1;
      setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
      struct sockaddr_in a;
-@@ -1259,11 +2324,20 @@
+@@ -1259,41 +3340,74 @@
      a.sin_family = AF_INET;
      a.sin_port = htons((uint16_t)s_port);
      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -4165,7 +6773,7 @@
          return;
      }
 +    LOG("server: bind ok 127.0.0.1:%d", s_port);
-+    if (listen(fd, 16) != 0) {
++    if (listen(fd, 64) != 0) {
 +        int error = errno;
 +        LOG("server: listen failed port=%d errno=%d", s_port, error);
 +        close(fd);
@@ -4174,16 +6782,81 @@
 +    LOG("server: listen ok port=%d", s_port);
      s_listen_fd = fd;
      s_srv_stop = 0;
-     pthread_t t;
-@@ -1279,6 +2353,7 @@
+-    pthread_t t;
++    s_srv_dead = 0;
+     pthread_attr_t at;
+     pthread_attr_init(&at);
+-    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+-    int rc = pthread_create(&t, &at, accept_thread, NULL);
++    int rc = pthread_create(&s_accept_th, &at, accept_thread, NULL);
+     pthread_attr_destroy(&at);
++    if (rc == 0) {
++        s_accept_running = 1;
++    } else {
++        close(fd);
++        s_listen_fd = -1;
++    }
+     LOG("server: 127.0.0.1:%d ready%s%s (thread rc=%d)", s_port,
+         s_up.enabled ? ", proxying " : "", s_up.enabled ? s_up.base : "", rc);
+ }
+ 
++static void server_stop_listener(void)
++{
++    if (s_listen_fd < 0 && !s_accept_running) return;
++    s_srv_stop = 1;
++    if (s_listen_fd >= 0) {
++        shutdown(s_listen_fd, SHUT_RDWR);
++        if (!s_srv_dead) {
++            int w = socket(AF_INET, SOCK_STREAM, 0);
++            if (w >= 0) {
++                set_timeouts(w, 1);
++                struct sockaddr_in a;
++                memset(&a, 0, sizeof a);
++                a.sin_family = AF_INET;
++                a.sin_port = htons((uint16_t)s_port);
++                a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++                connect(w, (struct sockaddr *)&a, sizeof a);   /* connect-ok: loopback wake, bounded timeout */
++                close(w);
++            }
++        }
++    }
++    if (s_accept_running) {
++        pthread_join(s_accept_th, NULL);
++        s_accept_running = 0;
++    }
++    if (s_listen_fd >= 0) {
++        close(s_listen_fd);
++        s_listen_fd = -1;
++    }
++    s_srv_dead = 0;
++}
++
  static void server_stop(void)
  {
-     if (s_listen_fd < 0) return;
+-    if (s_listen_fd < 0) return;
+-    s_srv_stop = 1;
+-    /* Wake the accept thread with a connection of our own; it sees the stop
+-     * flag and exits. Then the socket can go. */
+-    int w = socket(AF_INET, SOCK_STREAM, 0);
+-    if (w >= 0) {
+-        struct sockaddr_in a;
+-        memset(&a, 0, sizeof a);
+-        a.sin_family = AF_INET;
+-        a.sin_port = htons((uint16_t)s_port);
+-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+-        connect(w, (struct sockaddr *)&a, sizeof a);   /* connect-ok: loopback wake, answers at once */
+-        close(w);
+-    }
+-    close(s_listen_fd);
+-    s_listen_fd = -1;
++    if (s_listen_fd < 0 && !s_accept_running) return;
 +    speedtest_suspend();
-     s_srv_stop = 1;
-     /* Wake the accept thread with a connection of our own; it sees the stop
-      * flag and exits. Then the socket can go. */
-@@ -1304,10 +2379,32 @@
++    evo_webui_update_set_blocked(1);
++    server_stop_listener();
+     LOG("server: stopped");
+ }
+ 
+@@ -1304,10 +3418,11 @@
      int uid = pick_user();
      if (ensure_initialized() != 0) {
          LOG("NO-GO at Initialize");
@@ -4191,8 +6864,16 @@
          s_state = P_OFF;
          return;
      }
+-    server_start();
 +    if (!strcmp(s_hook_profile, "nuvio")) s_nuvio_failure[0] = '\0';
-     server_start();
+     evo_mkdir(evo_data_path("webui"));
+     char leaf[200];
+     snprintf(leaf, sizeof leaf, "webui/%s_%d.json", s_up.enabled ? s_up.host : "local",
+@@ -1315,9 +3430,32 @@
+     pthread_mutex_lock(&s_store_mx);
+     snprintf(s_store_path, sizeof s_store_path, "%s", evo_data_path(leaf));
+     pthread_mutex_unlock(&s_store_mx);
++    server_start();
 +    if (!strcmp(s_hook_profile, "nuvio")) {
 +        if (s_listen_fd < 0) {
 +            if (!s_nuvio_failure[0])
@@ -4213,10 +6894,6 @@
 +        }
 +        close(webui_fd);
 +    }
-     evo_mkdir(evo_data_path("webui"));
-     char leaf[200];
-     snprintf(leaf, sizeof leaf, "webui/%s_%d.json", s_up.enabled ? s_up.host : "local",
-@@ -1318,6 +2415,8 @@
      pthread_mutex_lock(&s_mx);
      s_close_req = 0;                     /* nothing stale from a previous page */
      s_hook_seen = 0;
@@ -4225,7 +6902,7 @@
      s_entry_failed = 0;
      s_handoff_ready = 0;
      pthread_mutex_unlock(&s_mx);
-@@ -1342,10 +2441,16 @@
+@@ -1342,10 +3480,16 @@
          s_param.header_y     = L->y;
          LOG("layout %s", L->name);
      }
@@ -4242,15 +6919,16 @@
          if (s_cycle && s_layout + 1 < LAYOUT_COUNT) {
              s_layout++;
              s_state = P_WAIT;
-@@ -1356,6 +2461,7 @@
+@@ -1356,6 +3500,8 @@
          s_state = P_OFF;
          return;
      }
 +    speedtest_resume();
++    evo_webui_update_set_blocked(0);
      s_state = P_RUN;
      s_frames = 0;
      s_last_status = -1;
-@@ -1452,6 +2558,8 @@
+@@ -1452,6 +3598,8 @@
  {
      snprintf(s_error, sizeof s_error, "%s", msg);
      s_error_pending = 1;
@@ -4259,7 +6937,7 @@
  }
  
  int evo_webui_take_error(char *buf, size_t cap)
-@@ -1474,6 +2582,11 @@
+@@ -1474,6 +3622,11 @@
      snprintf(s_hook_profile, sizeof s_hook_profile, "%s", hook_profile ? hook_profile : "");
      if (s_preload_rc < 0) {
          LOG("open refused: the dialog module never loaded (0x%08x)", (unsigned)s_preload_rc);
@@ -4271,7 +6949,7 @@
          return -2;
      }
      memset(&s_up, 0, sizeof s_up);
-@@ -1505,7 +2618,9 @@
+@@ -1505,7 +3658,9 @@
          s_hook_profile[0] ? s_hook_profile : "media-server");
      s_error_pending = 0;
      s_check_rc = 0;
@@ -4282,7 +6960,7 @@
          s_check_rc = 1;                  /* nothing to reach: the page is in the app */
      } else {
          pthread_t t;
-@@ -1521,17 +2636,50 @@
+@@ -1521,17 +3676,50 @@
      return 0;
  }
  
@@ -4336,7 +7014,28 @@
      if (s_state != P_PLAYING) return;
      LOG("playback %s - reopening %s", played ? "ended" : "failed to start", s_reopen_url);
      s_state = P_WAIT;
-@@ -1601,6 +2749,12 @@
+@@ -1558,6 +3746,20 @@
+     if (s_state == P_OFF) return;
+ 
+     tlog_drain();
++    if (s_srv_dead) {
++        static uint64_t s_last_restart_ms = 0;
++        struct timespec now_ts;
++        uint64_t now_ms = 0;
++        if (clock_gettime(CLOCK_MONOTONIC, &now_ts) == 0)
++            now_ms = (uint64_t)now_ts.tv_sec * 1000u + (uint64_t)now_ts.tv_nsec / 1000000u;
++        if (!s_last_restart_ms || now_ms - s_last_restart_ms >= 500) {
++            s_last_restart_ms = now_ms;
++            LOG("server: dead listener detected; restarting");
++            server_stop_listener();
++            server_start();
++            if (s_listen_fd < 0) s_srv_dead = 1;
++        }
++    }
+ 
+     switch (s_state) {
+     case P_OFF:
+@@ -1601,6 +3803,12 @@
              s_handoff_ready = 0;
              snprintf(s_play_url, sizeof s_play_url, "%s", s_h_url);
              snprintf(s_play_title, sizeof s_play_title, "%s", s_h_title);
@@ -4349,7 +7048,7 @@
              if (s_h_return[0])
                  snprintf(s_reopen_url, sizeof s_reopen_url, "%s", s_h_return);
          }
-@@ -1654,3 +2808,64 @@
+@@ -1654,3 +3862,64 @@
  #else
  typedef int evo_webui_not_built; /* keep the TU non-empty */
  #endif /* EVO_APP_MODULE */
@@ -4406,7 +7105,7 @@
 +        ++s_controller_navigation;
 +        s_controller_direction = direction;
 +    }
-+    if (shortcut >= 1 && shortcut <= 6) {
++    if (shortcut >= 1 && shortcut <= 8) {
 +        ++s_controller_keyboard;
 +        s_controller_shortcut = shortcut;
 +    }
@@ -4416,15 +7115,19 @@
 +}
 --- a/projects/evoplayer/ui_kit/include/evo_hui_complex.hpp
 +++ b/projects/evoplayer/ui_kit/include/evo_hui_complex.hpp
-@@ -6,7 +6,7 @@
+@@ -5,9 +5,9 @@
+  * kit's ComplexText provider: HarfBuzz shapes a run, the glyphs are drawn as
   * signed distance fields (stb_truetype) into an atlas that grows as text
   * appears, and the kit draws that atlas like any other font. Thai and the
-  * Indic scripts use Noto faces embedded in the binary; Chinese, Japanese and
+- * Indic scripts use Noto faces embedded in the binary; Chinese, Japanese and
 - * Korean use the Noto Sans CJK files in /data/evoplayer/fonts when they are
-+ * Korean use the Noto Sans CJK files in /data/nuvio/fonts when they are
-  * there (4-8 MB each, too big to embed).
+- * there (4-8 MB each, too big to embed).
++ * Indic scripts use Noto faces embedded in the binary. Chinese, Japanese and
++ * Korean use that same on-demand atlas. The build embeds Noto Sans CJK
++ * subset faces, and a file in /data/nuvio/fonts still wins.
   */
  #pragma once
+ 
 --- a/projects/evoplayer/ui_kit/include/evo_hui_osd.hpp
 +++ b/projects/evoplayer/ui_kit/include/evo_hui_osd.hpp
 @@ -32,6 +32,8 @@
@@ -4460,7 +7163,15 @@
      std::vector<std::pair<int, std::string>> hints_; /* ui::Button, label */
 --- a/projects/evoplayer/ui_kit/src/evo_hui_complex.cpp
 +++ b/projects/evoplayer/ui_kit/src/evo_hui_complex.cpp
-@@ -64,7 +64,7 @@
+@@ -56,6 +56,7 @@
+     f_telugu,
+     f_malayalam,
+     f_sc,
++    f_tc,
+     f_jp,
+     f_kr,
+     f_count
+@@ -64,7 +65,7 @@
  struct FaceSpec
  {
      const char *bundle; /* embedded in the binary, or null */
@@ -4469,6 +7180,184 @@
      const char *lang;
  };
  
+@@ -75,9 +76,10 @@
+     {"fonts/NotoSansTamil-Regular.ttf", nullptr, "ta"},
+     {"fonts/NotoSansTelugu-Regular.ttf", nullptr, "te"},
+     {"fonts/NotoSansMalayalam-Regular.ttf", nullptr, "ml"},
+-    {nullptr, "NotoSansSC-Regular.otf", "zh"},
+-    {nullptr, "NotoSansJP-Regular.otf", "ja"},
+-    {nullptr, "NotoSansKR-Regular.otf", "ko"},
++    {"fonts/NotoSansSC-Regular.otf", "NotoSansSC-Regular.otf", "zh"},
++    {"fonts/NotoSansTC-Regular.otf", "NotoSansTC-Regular.otf", "zh-Hant"},
++    {"fonts/NotoSansJP-Regular.otf", "NotoSansJP-Regular.otf", "ja"},
++    {"fonts/NotoSansKR-Regular.otf", "NotoSansKR-Regular.otf", "ko"},
+ };
+ 
+ Group group_of(char32_t c)
+@@ -135,6 +137,7 @@
+ struct ShapedGlyph
+ {
+     std::uint32_t id;
++    int face = -1;
+     float advance, dx, dy; /* in ems; y up */
+ };
+ 
+@@ -195,6 +198,28 @@
+         if (g == g_cjk)
+             return cjk_mask() != 0;
+         return true; /* the others are in the binary */
++    }
++
++    /* True when some CJK face has this scalar. A miss stays missing
++     * so the caption can fall back to RmlUi instead of a box. */
++    bool cjk_glyph(char32_t codepoint)
++    {
++        int prefer = f_sc;
++        if (is_kana(codepoint))
++            prefer = f_jp;
++        else if (is_hangul(codepoint))
++            prefer = f_kr;
++        const int order[] = {prefer, f_sc, f_tc, f_jp, f_kr};
++        for (const int candidate : order)
++        {
++            if (candidate < f_sc || candidate > f_kr)
++                continue;
++            Face *chosen = load(candidate);
++            if (chosen != nullptr &&
++                FT_Get_Char_Index(chosen->ft, static_cast<FT_ULong>(codepoint)) != 0)
++                return true;
++        }
++        return false;
+     }
+ 
+     /* The face a run of one group is drawn with. */
+@@ -229,10 +254,15 @@
+                 want = f_kr;
+         }
+         const int mask = cjk_mask();
+-        if (mask & (1 << (want - f_sc)))
++        auto present = [&](int face) {
++            if (mask & (1 << (face - f_sc)))
++                return true;
++            return kFaces[face].bundle != nullptr;
++        };
++        if (present(want))
+             return want;
+         for (int f = f_sc; f <= f_kr; ++f)
+-            if (mask & (1 << (f - f_sc)))
++            if (present(f))
+                 return f;
+         return -1;
+     }
+@@ -244,16 +274,7 @@
+             return f.ok ? &f : nullptr;
+         f.tried = true;
+         std::size_t size = 0;
+-        if (kFaces[id].bundle)
+-        {
+-            const EvoRmlBundleFile *b = evo_rmlui_bundle_find(kFaces[id].bundle);
+-            if (b)
+-            {
+-                f.data = b->data;
+-                size = b->size;
+-            }
+-        }
+-        else
++        if (kFaces[id].file)
+         {
+             const std::string path = cjk_path(id);
+             if (std::FILE *fp = std::fopen(path.c_str(), "rb"))
+@@ -273,6 +294,15 @@
+                 std::fclose(fp);
+             }
+         }
++        if ((!f.data || size == 0) && kFaces[id].bundle)
++        {
++            const EvoRmlBundleFile *b = evo_rmlui_bundle_find(kFaces[id].bundle);
++            if (b)
++            {
++                f.data = b->data;
++                size = b->size;
++            }
++        }
+         if (!f.data || size == 0)
+         {
+             evo_boot_log("hui: complex font %d unavailable", id);
+@@ -318,7 +348,7 @@
+         if (hit != shapes.end())
+             return &hit->second;
+         Face *f = load(id);
+-        if (!f)
++        if (!f && id < f_sc)
+             return nullptr;
+         if (shapes.size() >= kShapeCacheMax)
+             shapes.clear();
+@@ -328,15 +358,31 @@
+              * Hangul shaper would take syllables apart into jamo, which a subset
+              * font cannot put back together. */
+             Shaped &plain = shapes[key];
+-            const float em = static_cast<float>(f->upem);
++            const int order[] = {id, f_sc, f_tc, f_jp, f_kr};
+             for (const char32_t c : run)
+             {
++                int use = -1;
+                 hb_codepoint_t gid = 0;
+-                if (!hb_font_get_nominal_glyph(f->font, c, &gid))
+-                    gid = 0;
++                Face *chosen = nullptr;
++                for (const int candidate : order)
++                {
++                    if (candidate < f_sc || candidate > f_kr)
++                        continue;
++                    Face *attempt = load(candidate);
++                    if (attempt && hb_font_get_nominal_glyph(attempt->font, c, &gid))
++                    {
++                        use = candidate;
++                        chosen = attempt;
++                        break;
++                    }
++                }
++                if (use < 0 || chosen == nullptr)
++                    continue;
++                const float em = static_cast<float>(chosen->upem);
+                 ShapedGlyph g;
+                 g.id = gid;
+-                g.advance = static_cast<float>(hb_font_get_glyph_h_advance(f->font, gid)) / em;
++                g.face = use;
++                g.advance = static_cast<float>(hb_font_get_glyph_h_advance(chosen->font, gid)) / em;
+                 g.dx = g.dy = 0.0f;
+                 plain.glyphs.push_back(g);
+                 plain.width += g.advance;
+@@ -359,6 +405,7 @@
+         {
+             ShapedGlyph g;
+             g.id = info[i].codepoint;
++            g.face = id;
+             g.advance = static_cast<float>(pos[i].x_advance) / em;
+             g.dx = static_cast<float>(pos[i].x_offset) / em;
+             g.dy = static_cast<float>(pos[i].y_offset) / em;
+@@ -471,7 +518,11 @@
+ bool ComplexText::handles(char32_t codepoint) const
+ {
+     const Group g = group_of(codepoint);
+-    return g != g_none && impl_->available(g);
++    if (g == g_none)
++        return false;
++    if (g == g_cjk)
++        return impl_->cjk_glyph(codepoint);
++    return impl_->available(g);
+ }
+ 
+ float ComplexText::sdf_range(float size) const
+@@ -531,7 +582,7 @@
+                 return;
+             for (const ShapedGlyph &sg : s->glyphs)
+             {
+-                const Cached *c = impl_->glyph(*this, face, sg.id);
++                const Cached *c = impl_->glyph(*this, sg.face, sg.id);
+                 if (c && c->w > 0 && c->h > 0)
+                 {
+                     hui::gfx::GlyphQuad q;
 --- a/projects/evoplayer/ui_kit/src/evo_hui_modals.cpp
 +++ b/projects/evoplayer/ui_kit/src/evo_hui_modals.cpp
 @@ -18,18 +18,33 @@
@@ -4657,7 +7546,68 @@
  
  std::string fit(const ui::FontRef &font, const std::string &text, float size, float width)
  {
-@@ -180,6 +195,16 @@
+@@ -49,6 +64,60 @@
+     else
+         std::snprintf(b, sizeof b, "%ld:%02ld", s / 60, s % 60);
+     return b;
++}
++
++/* Wrap subtitle lines to match playback.rcss (1560 px) so long single-line
++ * cues wrap onto multiple centered lines instead of clipping off screen. */
++std::vector<std::string> wrap_caption_lines(
++    const ui::FontRef &font, const std::vector<std::string> &in, float sz, float max_w)
++{
++    std::vector<std::string> out;
++    auto push_broken = [&](const std::string &word) {
++        std::string cur;
++        for (std::size_t i = 0; i < word.size();) {
++            const unsigned char c = static_cast<unsigned char>(word[i]);
++            std::size_t n = 1;
++            if ((c & 0xe0) == 0xc0) n = 2;
++            else if ((c & 0xf0) == 0xe0) n = 3;
++            else if ((c & 0xf8) == 0xf0) n = 4;
++            if (i + n > word.size()) n = word.size() - i;
++            std::string next = cur + word.substr(i, n);
++            if (!cur.empty() && font.measure(next, sz) > max_w) {
++                out.push_back(cur);
++                cur = word.substr(i, n);
++            } else {
++                cur = std::move(next);
++            }
++            i += n;
++        }
++        if (!cur.empty()) out.push_back(cur);
++    };
++    for (const std::string &raw : in) {
++        if (raw.empty() || font.measure(raw, sz) <= max_w) {
++            if (!raw.empty()) out.push_back(raw);
++            continue;
++        }
++        std::string line;
++        std::size_t pos = raw.find_first_not_of(" \t");
++        while (pos != std::string::npos) {
++            const std::size_t end = raw.find_first_of(" \t", pos);
++            const std::string word = raw.substr(pos, end == std::string::npos ? end : end - pos);
++            const std::string cand = line.empty() ? word : line + " " + word;
++            if (!line.empty() && font.measure(cand, sz) > max_w) {
++                out.push_back(line);
++                line.clear();
++                if (font.measure(word, sz) > max_w) push_broken(word);
++                else line = word;
++            } else if (line.empty() && font.measure(word, sz) > max_w) {
++                push_broken(word);
++            } else {
++                line = cand;
++            }
++            pos = end == std::string::npos ? end : raw.find_first_not_of(" \t", end);
++        }
++        if (!line.empty()) out.push_back(line);
++    }
++    return out;
+ }
+ 
+ std::vector<std::string> split_lines(const char *text)
+@@ -180,6 +249,16 @@
      if (skip_on_)
          skip_label_ = p.skip_label;
      raw_.skip_label = nullptr;
@@ -4674,7 +7624,7 @@
      sub_lines_ = split_lines(p.subtitle_text);
      sub2_lines_ = split_lines(p.subtitle_text2);
      raw_.title = raw_.metadata = nullptr; /* never read the copied pointers */
-@@ -264,158 +289,212 @@
+@@ -264,158 +343,212 @@
      for (const std::string &l : sub2_lines_)
          if (!font_covers(*font.font, l))
              return false;
@@ -4977,7 +7927,7 @@
      {
          const float s = 0.85f + 0.15f * paused_.value;
          list.push_transform(s, 960, 520, 0, 0);
-@@ -460,7 +539,7 @@
+@@ -460,7 +593,7 @@
      const float size = caption_size(raw_.subtitle_face);
      const float line_h = size * 1.25f;
      /* Lifted above the timeline while the chrome is up. */
@@ -4986,7 +7936,7 @@
  
      const ui::FontRef &font = caption_font(fonts, raw_.subtitle_style);
      const bool heavy = raw_.subtitle_style == 3;
-@@ -494,8 +573,8 @@
+@@ -494,22 +627,30 @@
              Rect r{static_cast<float>(raw_.subtitle_image_x) * sx, static_cast<float>(raw_.subtitle_image_y) * sy,
                     static_cast<float>(raw_.subtitle_image_w) * sx, static_cast<float>(raw_.subtitle_image_h) * sy};
              /* Lifted clear of the timeline while the chrome is up. */
@@ -4997,7 +7947,34 @@
              list.image(tex, r, ::hui::gfx::kFullUv, kWhite);
              top = r.y;
          }
-@@ -518,7 +597,7 @@
+     }
+     if (!sub_lines_.empty())
+-        top = block(sub_lines_, bottom, size, kWhite);
++    {
++        const auto wrapped = wrap_caption_lines(font, sub_lines_, size, 1560.0f);
++        if (!wrapped.empty())
++            top = block(wrapped, bottom, size, kWhite);
++    }
+     if (!sub2_lines_.empty())
+     {
+         const Color ink = kSub2[std::clamp(raw_.subtitle2_color, 0, 2)];
+         const float sz2 = size * 0.85f;
+-        if (raw_.subtitle2_position == 1)
+-            block(sub2_lines_, 120.0f + static_cast<float>(sub2_lines_.size()) * sz2 * 1.25f, sz2, ink);
+-        else
+-            block(sub2_lines_, top - 12.0f, sz2, ink);
++        const auto wrapped2 = wrap_caption_lines(font, sub2_lines_, sz2, 1560.0f);
++        if (!wrapped2.empty())
++        {
++            if (raw_.subtitle2_position == 1)
++                block(wrapped2, 120.0f + static_cast<float>(wrapped2.size()) * sz2 * 1.25f, sz2, ink);
++            else
++                block(wrapped2, top - 12.0f, sz2, ink);
++        }
+     }
+     (void)line_h;
+ }
+@@ -518,7 +659,7 @@
   * own opacity so it shows with the controls hidden too. */
  void OsdScreen::draw_skip(DrawList &list, const Context &ctx) const
  {
@@ -5006,7 +7983,7 @@
          return;
      const ui::Fonts &fonts = ctx.fonts;
      ui::Hint hint{ui::Button::triangle, skip_label_.c_str()};
-@@ -544,7 +623,7 @@
+@@ -544,7 +685,7 @@
  void OsdScreen::draw_music(DrawList &list, const Context &ctx) const
  {
      const ui::Fonts &fonts = ctx.fonts;
@@ -5015,7 +7992,7 @@
      draw_backdrop(list, ctx);
      const Rect card{960 - 520, 300, 1040, 380};
      list.shadow({card.x, card.y + 30, card.w, card.h}, page::kRadiusCard, 60, kBlack.with_alpha(0.6f));
-@@ -578,7 +657,7 @@
+@@ -578,7 +719,7 @@
      const Rect panel{kMargin, 200, 760, 560};
      list.rounded_rect(panel, page::kRadiusCard, kBlack.with_alpha(0.72f));
      list.bordered_rect(panel, page::kRadiusCard, kClear, 1.0f, kWhite.with_alpha(0.12f));
@@ -5024,7 +8001,7 @@
               Align::left, 3.0f);
      float y = panel.y + 84;
      for (const std::string &l : hud_lines_)
-@@ -642,6 +721,8 @@
+@@ -642,6 +783,8 @@
      {
          draw_centre(list, ctx);
          draw_captions(list, ctx, chrome);
@@ -5033,7 +8010,7 @@
          draw_skip(list, ctx);
      }
      if (hud_on_)
-@@ -652,7 +733,7 @@
+@@ -652,7 +795,7 @@
          std::snprintf(fps, sizeof fps, "%d FPS", raw_.fps);
          const Rect chip{1920 - 180, 40, 140, 40};
          list.rounded_rect(chip, 20, kBlack.with_alpha(0.6f));
@@ -5042,7 +8019,7 @@
      }
  }
  
-@@ -664,7 +745,85 @@
+@@ -664,7 +807,85 @@
      out->text = title_;
      out->index = out->total = 1;
      out->rect = {0, 0, 1920, 1080};
@@ -5246,6 +8223,14 @@
      Rml::ElementDocument* m_launch_doc = nullptr;
      Rml::ElementDocument* m_list_doc = nullptr;
      Rml::ElementDocument* m_browser_doc = nullptr;
+@@ -792,6 +811,7 @@
+     Rml::ElementDocument* m_image_doc = nullptr;   // #81
+     Rml::ElementDocument* m_surround_doc = nullptr;
+     Rml::ElementDocument* m_playback_doc = nullptr;
++    bool m_nuvio_remote_glyphs = false;
+     Rml::ElementDocument* m_dialog_doc = nullptr;
+     Rml::ElementDocument* m_settings_doc = nullptr;
+     Rml::ElementDocument* m_about_doc = nullptr;
 --- a/projects/evoplayer/ui_rml/include/evo_rmlui_bridge.h
 +++ b/projects/evoplayer/ui_rml/include/evo_rmlui_bridge.h
 @@ -73,7 +73,17 @@
@@ -5276,7 +8261,49 @@
  void evo_rmlui_update_list(const evo_rmlui_list_params_t* params);
 --- a/projects/evoplayer/ui_rml/src/evo_rmlui_app.cpp
 +++ b/projects/evoplayer/ui_rml/src/evo_rmlui_app.cpp
-@@ -232,7 +232,7 @@
+@@ -1,5 +1,41 @@
+ #include "evo_features.h"
+ #include "evo_rmlui_app.h"
++
++#include <string>
++namespace hui { namespace ui { bool remote_glyphs(); } }
++static void nuvio_glyph_src(Rml::ElementDocument *doc, const char *id, const char *prefix,
++                             const char *controller, const char *remote, bool use_remote)
++{
++    if (!doc) return;
++    if (auto *el = doc->GetElementById(id))
++        el->SetAttribute("src", std::string(prefix) + (use_remote ? remote : controller));
++}
++static void nuvio_glyph_text(Rml::ElementDocument *doc, const char *id, const char *controller,
++                              const char *remote, bool use_remote)
++{
++    if (!doc) return;
++    if (auto *el = doc->GetElementById(id))
++        el->SetInnerRML(use_remote ? remote : controller);
++}
++static void nuvio_apply_input_glyphs(Rml::ElementDocument *playback, Rml::ElementDocument *subtitles,
++                                      bool use_remote)
++{
++    nuvio_glyph_src(playback, "glyph-play", "icons/", "btn_cross.png", "btn_remote_ok.png", use_remote);
++    nuvio_glyph_src(playback, "glyph-seek", "icons/", "btn_dpad.png", "btn_remote_arrows.png", use_remote);
++    nuvio_glyph_src(playback, "glyph-info", "icons/", "btn_square.png", "btn_remote_info.png", use_remote);
++    nuvio_glyph_src(playback, "glyph-aspect", "icons/", "btn_triangle.png", "btn_remote_yellow.png", use_remote);
++    nuvio_glyph_src(playback, "glyph-back", "icons/", "btn_circle.png", "btn_remote_back.png", use_remote);
++    nuvio_glyph_text(playback, "tag-chapter", "L1 / R1", "CH- / CH+", use_remote);
++    nuvio_glyph_text(playback, "tag-audio", "R2", "Red", use_remote);
++    nuvio_glyph_text(playback, "tag-subs", "UP / DN", "Green", use_remote);
++    nuvio_glyph_text(playback, "tag-sync", "TRACKPAD &lt; &gt;", "- / +", use_remote);
++    nuvio_glyph_src(subtitles, "glyph-square", "../icons/", "btn_square.png", "btn_remote_info.png", use_remote);
++    nuvio_glyph_src(subtitles, "glyph-triangle", "../icons/", "btn_triangle.png", "btn_remote_yellow.png", use_remote);
++    nuvio_glyph_src(subtitles, "glyph-back", "../icons/", "btn_circle.png", "btn_remote_back.png", use_remote);
++    nuvio_glyph_text(subtitles, "tag-sync", "&lt; &gt;", "- / +", use_remote);
++    nuvio_glyph_text(subtitles, "tag-second", "L1 R1", "CH- CH+", use_remote);
++}
++
+ #if defined(EVO_AGC_DEVICE)
+ #include "evo_hui.h"
+ #endif
+@@ -232,7 +268,7 @@
          m_launch_doc, m_list_doc, m_browser_doc, m_changelog_doc, m_reader_doc,
          m_image_doc, m_surround_doc, m_playback_doc, m_dialog_doc,
          m_settings_doc, m_about_doc, m_subtitles_doc, m_mediainfo_doc,
@@ -5285,7 +8312,7 @@
      };
      for (Rml::ElementDocument* doc : screens) {
          if (!doc || doc == keep) continue;
-@@ -322,7 +322,7 @@
+@@ -322,7 +358,7 @@
       * the /app0 sandbox's broken directory traversal never comes into play.
       * The remaining entries are host/dev fallbacks (fopen against loose
       * files) for when the bundle hasn't been (re)generated. The old
@@ -5294,7 +8321,7 @@
       * #44 out-of-band FTP sync target - are gone: that sync is removed
       * (deploy-app.sh), and shipping a self-contained .ffpfsc means those
       * loose console-side copies must have zero effect on rendering. */
-@@ -355,7 +355,7 @@
+@@ -355,7 +391,7 @@
              Rml::LoadFontFace(p + "NotoSansThai-Bold.ttf", true);
              /* CJK is 4-8 MB a script, too big to embed in the binary: load
               * whichever Noto Sans CJK subset files are in the data folder
@@ -5303,7 +8330,7 @@
  #if defined(EVO_AGC_DEVICE)
              for (const char* cjk : { "NotoSansSC-Regular.otf", "NotoSansJP-Regular.otf",
                                       "NotoSansKR-Regular.otf" }) {
-@@ -396,6 +396,10 @@
+@@ -396,6 +432,10 @@
      };
  
      for (const auto& p : rml_prefixes) {
@@ -5314,10 +8341,18 @@
          if (!m_launch_doc) {
              m_launch_doc = m_context->LoadDocument(p + "launch.rml");
              if (m_launch_doc) m_launch_doc->Hide();
-@@ -2748,6 +2752,89 @@
+@@ -2744,9 +2784,95 @@
+     /* position_sec ticks every playing frame, so this only actually skips
+      * while genuinely paused and idle - the theme-generation gate still
+      * catches a theme switch during that pause. */
+-    if (state == m_last_state && m_theme_generation == m_theme_gen_playback) return;
++    if (state == m_last_state && m_theme_generation == m_theme_gen_playback &&
++        hui::ui::remote_glyphs() == m_nuvio_remote_glyphs) return;
++    m_nuvio_remote_glyphs = hui::ui::remote_glyphs();
++    nuvio_apply_input_glyphs(m_playback_doc, m_subtitles_doc, m_nuvio_remote_glyphs);
      m_theme_gen_playback = m_theme_generation;
      m_frame_dirty = true;
- 
++
 +    if (state.skip_label != m_last_state.skip_label) {
 +        if (auto* prompt = m_playback_doc->GetElementById("nuvio-skip")) {
 +            prompt->SetProperty("display", state.skip_label.empty() ? "none" : "flex");
@@ -5400,11 +8435,10 @@
 +    if (state.nuvio_active != m_last_state.nuvio_active || state.nuvio_loading_status != m_last_state.nuvio_loading_status)
 +        if (auto *label = m_playback_doc->GetElementById("loading-label"))
 +            label->SetInnerRML(state.nuvio_active ? general_text(state.nuvio_loading_status) : "LOADING");
-+
+ 
      m_last_state = state;
  
-     /* GL-5 (#81): caption-only mode — a subtitle cue is up but the playback
-@@ -2842,7 +2929,30 @@
+@@ -2842,7 +2968,30 @@
      // 1. Title & Meta
      Rml::Element* el_title = m_playback_doc->GetElementById("media-title");
      if (el_title) {
@@ -5436,7 +8470,7 @@
      }
  
      Rml::Element* el_meta = m_playback_doc->GetElementById("media-meta");
-@@ -2904,9 +3014,9 @@
+@@ -2904,9 +3053,9 @@
              el_dec->SetProperty("display", "inline-block");
              el_dec->SetInnerRML(state.decoder_badge);
              bool hw = state.decoder_badge.find("Hardware") != std::string::npos;
@@ -5449,7 +8483,7 @@
          }
      }
      // #103: upscaler badge - hidden when upscaling is Off in Settings
-@@ -2958,18 +3068,18 @@
+@@ -2958,18 +3107,18 @@
      Rml::Element* el_fill = m_playback_doc->GetElementById("progress-fill");
      if (el_fill) {
          el_fill->SetProperty("width", evo_fmt("%.1f%%", pct));
@@ -5471,7 +8505,7 @@
          if (state.scrub_active) {
              el_scrub->SetProperty("display", "flex");
              Rml::Element* el_stime = m_playback_doc->GetElementById("scrub-time");
-@@ -2981,21 +3091,22 @@
+@@ -2981,21 +3130,22 @@
  
      Rml::Element* el_scrub_lbl = m_playback_doc->GetElementById("scrub-label");
      if (el_scrub_lbl) {
@@ -5499,7 +8533,7 @@
              el_pause->SetProperty("display", "flex");
          } else {
              el_pause->SetProperty("display", "none");
-@@ -3003,7 +3114,7 @@
+@@ -3003,7 +3153,7 @@
      }
  
      if (Rml::Element* el_load = m_playback_doc->GetElementById("loading-badge")) {
@@ -5508,7 +8542,7 @@
          el_load->SetProperty("display", (state.loading && !state.scrub_active) ? "flex" : "none");
      }
  
-@@ -3035,7 +3146,8 @@
+@@ -3035,7 +3185,8 @@
              "item-seek", "item-chapter", "progress-container", "time-row" };
          for (const char* id : k_vod_only)
              if (Rml::Element* e = m_playback_doc->GetElementById(id))
@@ -5518,7 +8552,7 @@
          /* #150: the chapter hint only for a file that has chapters. */
          if (Rml::Element* e = m_playback_doc->GetElementById("item-chapter"))
              e->SetProperty("display", (state.is_live || state.chapter_count == 0) ? "none" : "flex");
-@@ -4331,3 +4443,21 @@
+@@ -4331,3 +4482,21 @@
  #endif
  }
  
@@ -5586,30 +8620,19 @@
  # ---------------------------------------------------------------------------
  begin "native-app dependencies"
 -eval "$("${SCRIPTS_DIR}/setup-native-app-deps.sh")"
-+ZLIB_ARCHIVE="${NUVIO_MAC_SDK}/usr/lib/libz.tbd"
++ZLIB_ARCHIVE="$(pkg-config --variable=libdir zlib)/libz.a"
  need_file "${ZLIB_ARCHIVE:?}" "zlib bootstrap did not yield an archive"
  
  # ---------------------------------------------------------------------------
-@@ -195,8 +195,8 @@
- # ---------------------------------------------------------------------------
+@@ -196,7 +196,7 @@
  begin "building host converter (ps5-native-tool)"
  TOOL="${BUILD}/host/ps5-native-tool"
--clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
+ clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
 -    -I "${ZLIB_INCLUDE}" \
-+/usr/bin/clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
 +     \
      "${NATIVE}/native_app_builder.cpp" "${NATIVE}/self_container.cpp" \
      "${NATIVE}/elf_object.cpp" "${NATIVE}/sce_module_writer.cpp" \
      "${ZLIB_ARCHIVE}" -o "${TOOL}"
-@@ -211,7 +211,7 @@
-     expected_signed="$(awk '{print $1}' "${NATIVE}/runtime/libc.prx.sha256")"
-     local work="${BUILD}/runtime-shim"
-     mkdir -p "${work}"
--    clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-+    /usr/bin/clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-         "${NATIVE}/libc_builder.cpp" -o "${work}/libc-builder"
-     local copy
-     for copy in a b; do
 @@ -289,7 +289,7 @@
      # cached mount is caught immediately instead of costing a console session.
      # Written to a generated header to sidestep -D string quoting through the
@@ -5651,7 +8674,7 @@
  # sets it, see tools/native-app/ps5-pie.ld). At 0x4000 past one the console read
  # one 64 KB block of .rodata from the block before it.
 -RO_OFFSET="$(readelf -lW "${BUILD}/eboot.elf" | awk '$1=="LOAD" && $7=="R" && $8 ~ /^0x/ {print $2; exit}')"
-+RO_OFFSET="$(llvm-readelf -lW "${BUILD}/eboot.elf" | awk '!seen && $1=="LOAD" && $7=="R" && $8 ~ /^0x/ {print $2; seen=1}')"
++RO_OFFSET="$(readelf -lW "${BUILD}/eboot.elf" | awk '!seen && $1=="LOAD" && $7=="R" && $8 ~ /^0x/ {print $2; seen=1}')"
  if [[ -n "${RO_OFFSET}" ]] && (( (RO_OFFSET & 0xFFFF) != 0 )); then
      die "read-only segment at file offset ${RO_OFFSET}, not a multiple of 64 KB - the console misreads .rodata (see ps5-pie.ld)"
  fi

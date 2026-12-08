@@ -398,6 +398,7 @@ assert(vm.runInContext('StreamLinkCacheStore.getValid({itemId:"tt1"}, 60000)', l
 assert.equal(vm.runInContext('StreamLinkCacheStore.getValid({itemId:"tt2"}, 60000)', linkContext), null);
 let requests = 0; let complete;
 const cacheContext = vm.createContext({ URL, AbortController, setTimeout, clearTimeout,
+  withRequestTimeout: (fn) => fn(null),
   INTRODB_API_URL:'https://metadata.invalid', Platform:{isWebOS:()=>false,isTizen:()=>false},
   fetch: () => { ++requests; return new Promise(resolve => complete = value => resolve({ok:true,json:async()=>value})); } });
 load('skipIntroRepository.js', cacheContext);
@@ -487,6 +488,106 @@ int main(){
  policy.active=1;screen.m_nextEpisodeState=1042;
  evo_playback_osd_params_t p;p.chrome_hidden=1;
  screen.fillNuvioPresentation(p);assert(p.nuvio_still_countdown==42);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            compile_run(source, tmp, cpp=True, extra_flags=['-I', str(SCRIPTS)])
+
+    def test_next_episode_card_visibility_and_hands_off_wake(self):
+        from tests.test_native_subtitles import compile_run
+        player_cpp = (SCRIPTS/'ps5-general-player.cpp').read_text()
+        vis = player_cpp.split('void PlayerScreen::updateNuvioPresentation', 1)[0]
+        upd = 'void PlayerScreen::updateNuvioPresentation' + player_cpp.split(
+            'void PlayerScreen::updateNuvioPresentation', 1)[1].split('void PlayerScreen::fillNuvioPresentation', 1)[0]
+        source = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include "ps5-general.h"
+static nuvio_presentation_t policy;
+const nuvio_presentation_t *evo_webui_presentation(){return &policy;}
+static nuvio_presentation_view_t stubView{};
+nuvio_presentation_view_t evo_webui_presentation_update(double,double,uint64_t,int,int,int,int){return stubView;}
+void evo_webui_presentation_clock(double,double,char *b,size_t){b[0]=0;}
+static bool video_frame_loaded=true,pb_prebuffer_hold=false;
+static volatile int video_decode_hold=0,pb_scrub_hold=0,video_decode_ready=1;
+static volatile int video_thread_running=1,video_thread_exited=0,video_decode_parked=0;
+static volatile int demux_thread_running=1,audio_decode_thread_running=1;
+static int screen=0,video_packet_queue=0,audio_packet_queue=0;
+static int packet_queue_count(int*){return 0;}
+static int evo_pb_is_paused(){return 0;}
+static int evo_pb_decode_fatal(){return 0;}
+static bool readerStalled(){return false;}
+static void evo_boot_log(const char*,...){}
+static struct {bool seek_discarding;} g_pp_pb;
+struct Playback {
+ bool isActive() const {return true;}
+ bool isMusicMode() const {return false;}
+ bool isLiveSource() const {return false;}
+ bool isScrubbing() const {return false;}
+ bool isPaused() const {return false;}
+ double getPositionSeconds() const {return 980;}
+ double getDurationSeconds() const {return 1000;}
+};
+static Playback g_pb;
+struct Application {
+ static Application& getInstance(){static Application a;return a;}
+ Playback* getPlaybackController(){return &g_pb;}
+};
+struct PlayerScreen {
+ nuvio_presentation_view_t m_nuvioView{};
+ std::string m_nuvioRecommendation;
+ char m_nuvioClock[64]{};
+ int m_nextEpisodeState=0;
+ int m_osdVisibilityAlpha=0;
+ bool m_playbackEnded=false,m_showStatsForNerds=false;
+ uint64_t m_controlsLastUsedMs=0;
+ uint64_t m_nuvioEndSuggestionSince=0;
+ uint64_t m_nuvioEndSuggestionHoldUntil=0;
+ int m_nuvioEndSuggestionKind=0;
+ uint64_t m_nuvioWaitSince=0;
+ int m_nuvioWaitReports=0;
+ bool nextEpisodeCardVisible(uint64_t now) const;
+ void updateNuvioPresentation(uint64_t now);
+};
+''' + vis + upd + r'''
+int main(){
+ PlayerScreen s;
+ policy.active=1;
+ // Hidden controls or expired 10s card must report invisible so R1/L1/Circle do not hijack.
+ s.m_nextEpisodeState=-1; s.m_osdVisibilityAlpha=0;
+ assert(!s.nextEpisodeCardVisible(50000));
+ s.m_osdVisibilityAlpha=255; s.m_nuvioEndSuggestionSince=50000;
+ assert(s.nextEpisodeCardVisible(59999));
+ assert(!s.nextEpisodeCardVisible(60000));
+ // Still Watching (>=1000) is separate from the end-suggestion card.
+ s.m_nextEpisodeState=1050;
+ assert(!s.nextEpisodeCardVisible(55000));
+ // Hands-off playback: next-episode transition from 0 -> 3 wakes controls for up to 10s.
+ s.m_nextEpisodeState=3; s.m_osdVisibilityAlpha=0;
+ s.m_controlsLastUsedMs=1000; s.m_nuvioEndSuggestionSince=0;
+ s.updateNuvioPresentation(50000);
+ assert(s.m_controlsLastUsedMs==50000 && s.m_nuvioEndSuggestionHoldUntil==60000 && s.m_nuvioEndSuggestionKind==1);
+ // Calling again for the same suggestion does not keep extending the 10s hold.
+ s.updateNuvioPresentation(55000);
+ assert(s.m_nuvioEndSuggestionHoldUntil==60000);
+ // Cancelling/dismissing clears the hold immediately.
+ s.m_nextEpisodeState=0;
+ s.updateNuvioPresentation(56000);
+ assert(s.m_nuvioEndSuggestionHoldUntil==0 && s.m_nuvioEndSuggestionKind==0);
+ // Hands-off recommendation also wakes controls even when m_osdVisibilityAlpha==0.
+ strcpy(policy.recommendations[0].title,"Next Movie");
+ strcpy(policy.recommendations[0].description,"Desc");
+ stubView.recommendation=1; s.m_osdVisibilityAlpha=0;
+ s.updateNuvioPresentation(70000);
+ assert(s.m_controlsLastUsedMs==70000 && s.m_nuvioEndSuggestionHoldUntil==80000 && s.m_nuvioEndSuggestionKind==2);
+ // Because OSD alpha was still 0 on that first frame, recommendation input stays gated until OSD opens.
+ assert(s.m_nuvioView.recommendation==0);
+ // Next frame once OSD fades in, recommendation input is active.
+ s.m_osdVisibilityAlpha=42;
+ s.updateNuvioPresentation(70016);
+ assert(s.m_nuvioView.recommendation==1);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

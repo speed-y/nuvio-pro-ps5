@@ -42,7 +42,7 @@ port never runs a browser inside the native decoder.
 | Playback exit | Stop Nuvio playback on Circle | Return without the hidden native confirmation |
 | Playback overlays | Keep active playback screens visible | Preserve native controls and dialogs |
 | Route state | Enable the Nuvio resume methods for the PS5 flag | Keep browsing state across browser recreation |
-| Public browser configuration | Read selected login and metadata values from the pinned official TV package | Enable QR login, TMDB metadata and Trakt catalogue requests |
+| Public browser configuration | Read selected login and metadata values from the pinned official TV package | Enable QR login, TMDB metadata and Trakt login and sync |
 | Browser UI hosting | Serve `webui/` from the title over loopback | Remove the computer that served the UI |
 | Host build | Select Linux or macOS toolchains and host zlib | Build the same PS5 sources on either host |
 
@@ -56,11 +56,12 @@ The old upstream identity is `PPSA99997`. Historical evidence retains that ident
 patches show changes to upstream files. The adapters also copy the loading
 artwork and the RML assets. The patches alone do not perform the full build.
 
-The browser UI uses Nuvio TV 1.4.1. EVO remains pinned to v0.13.5 with the existing native patches.
-Upstream now supplies nullable collection-rating normalization, manual source selection and series-wide stream preference lookup.
-PS5 adapters retain focused stream identity during incremental loading and defer preference writes until native playback succeeds.
-The adapters disable the new stream-link cache on PS5. Stream reuse still matches fresh addon results instead of storing signed URLs or headers.
-Onboarding keys pass through the existing focus engine once. Layout Back returns to experience selection.
+The browser UI uses Nuvio TV 1.5.6. EVO remains pinned to v0.13.5 with the existing native patches.
+Upstream now supplies nullable collection-rating normalization, manual source selection, series-wide stream preference lookup and eager stream-list focus retention.
+Upstream also removed duplicate onboarding key listeners and checks subtitle addon prefixes against resolved canonical IDs.
+PS5 adapters retain initial row-0 stream focus, skip browser OpenSubtitles range probes and defer preference writes until native playback succeeds.
+The adapters disable the stream-link cache on PS5. Stream reuse still matches fresh addon results instead of storing signed URLs or headers.
+Layout Back returns to experience selection on PS5.
 
 `scripts/native_skin.py` applies Nuvio's 1.3.11 player palette, bottom metadata and timeline to the native homebrew-ui renderer and RML fallback.
 It preserves native controller actions, playback state, subtitle styles, skip prompts, next-episode policy and clock visibility.
@@ -150,6 +151,14 @@ Unknown duration or a rejected demuxer seek can still prevent startup resume.
 
 The AGC playback bridge prefers the homebrew-ui HUD when that renderer can draw the current captions.
 RmlUi remains the fallback for unsupported caption glyphs.
+The build rebakes the HUD fallback atlas with Thai and Devanagari before packaging.
+Common CJK is drawn by the existing on-demand subtitle atlas.
+The console shader has six font slots, and that shader is already compiled.
+Kana uses Noto Sans JP and Hangul uses Noto Sans KR.
+Shared Han uses Noto Sans SC, then Traditional Chinese, Japanese and Korean.
+A character outside those faces leaves the caption on RmlUi.
+Startup and Settings compare `VERSION` with releases from `speed-y/nuvio-pro-ps5`.
+The update dialog links to that release and its package.
 Both HUDs must consume the skip, next-episode and playback-ended fields.
 Homebrew-ui copies the skip label before drawing, independent of the input string's lifetime.
 The prompt cards remain outside the fading controls, including when those controls are hidden.
@@ -173,7 +182,8 @@ Recovery does not need the playback-return URL or its route lifetime. It does no
 Successful imports clear the pending browser context. Missing or damaged checkpoints cannot supply another session's progress.
 Healthy checkpoints normally limit lost progress to approximately 30 seconds plus scheduling delay.
 Storage failures or a damaged latest slot can require an older position. Console power-loss durability and playback performance remain unverified.
-This bridge does not implement live Trakt or Simkl scrobbling.
+With an active Trakt account, return sync sends one Trakt stop scrobble from the reported position.
+This bridge does not implement live mid-playback Trakt or Simkl scrobbling.
 
 Before native handoff, Nuvio uses its existing IntroDB repository and playback identity to fetch intro, recap and credits intervals.
 Lookup respects the active profile's Skip Intro setting and has a four-second deadline.
@@ -382,7 +392,7 @@ or candidate directories on internal or USB storage. `nuvio.elf` serves that fol
 own proxy fetches the pages through it exactly as it fetched a LAN server before,
 so the hook injection, route resume and playback handoff keep working.
 
-The packaged runtime configuration includes the pinned official frontend's TMDB API key and Trakt client ID.
+The packaged runtime configuration includes the pinned official frontend's TMDB API key and Trakt OAuth client credentials.
 The build copies only selected browser configuration fields, not owner account state or unrelated client credentials.
 TMDB integration and its metadata options still follow the active profile's settings.
 
@@ -463,13 +473,36 @@ It uses existing native navigation and player actions, with one dispatch per fra
 Read failures release remote input. Recovery requires a neutral state and uses a one-second acquisition backoff.
 Browser ownership suspends the native receiver. Cleanup closes owned handles, not borrowed handles.
 Basic arrows, OK, Back and Menu are mapped. Supported transport codes reuse existing playback actions.
-Dedicated Play and Pause remain unbound because they must not act as toggles.
+Dedicated Play resumes playback. Dedicated Pause pauses playback. Neither key toggles.
+Hold OK for 700 ms in the player to open the action list.
+A short Menu press still toggles stats when that remote has a Menu key.
+Hints show Hold OK until a Menu or context-menu code arrives.
+Guide opens the chapter list when the title has chapters.
+Red opens audio, green opens subtitles, yellow skips, and blue goes next.
+Create an empty `/data/nuvio/remote-learn` file to pin the last raw code on screen.
+Delete that file to hide the code. `/mnt/usb0/evo_remote_learn` shows the same line.
+With that file open, choosing an action list row saves the last code in `/data/nuvio/remote-map`.
+The code table follows SDL `remote_key_map`. Indexes that file marks unknown stay unmapped.
+Button hints follow the last device. A controller press shows PlayStation shapes.
+A remote press shows generic keys. Play, pause, arrows, back and info are shapes.
+The preview is [input-glyphs-preview.png](input-glyphs-preview.png).
 Actual TV-remote delivery and behavior on firmware 12.70 remain hardware checks.
 
 The browser subtitle loader shares matching in-flight discovery across initial mount and native handoff.
 Its PS5 request tokens remain monotonic across remounts, so older lookups cannot overwrite a newer mount's candidates.
 The handoff checks mount identity as well as route, profile and source before transferring candidates.
 The four-second discovery limit can still exclude slower responses.
+
+## In-app self-update
+
+When the update check finds a newer `speed-y/nuvio-pro-ps5` release with a SHA-256 digest on `PPSA99996.zip`, the update prompt offers an Install button on PS5.
+`scripts/ps5-self-update.c` launches `/app0/self-updater.elf` through the loopback ELF loader on port 9021 and half-closes the transfer so older and newer loaders both start the helper.
+The helper reads a one-time loopback port and nonce from `/data/evoplayer/self-update.rendezvous`, connects back to the app, and receives the release ZIP over the `PSU1` stream.
+The helper verifies the SHA-256 digest, checks ZIP paths and symlinks, unpacks onto the same drive with `0777` permissions, and verifies `sce_sys/param.json` before reporting `staged`.
+After the browser flushes storage and sends `apply`, EVO drains the GPU and exits cleanly.
+The helper waits for `/mnt/sandbox/PPSA99996_*` to disappear and swaps the replaced entries atomically, rolling back on error.
+It then refreshes ShadowMountPlus metadata and any matching ProsperoStore receipt and posts a system notification.
+In-app self-update on firmware 12.70 remains a pending console check.
 
 ## Release layout
 

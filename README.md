@@ -40,6 +40,7 @@ Their work made this possible. This fork preserves their history, credits and li
   Connection retries keep their buffering indicator without warning popups. These changes still need PS5 validation.
 - **Browsing fixes.** Correct collection filters, improve Back navigation, fix focus styling and make settings actions reachable with the controller.
 - **Native download test.** Settings > Playback > Speed test measures one connection to TorBox's nearest test CDN. PS5 validation remains pending.
+- **In-app updates.** Update prompts can download, verify and install `PPSA99996.zip` through the bundled `self-updater.elf` helper, then close the app to finish swapping files. PS5 validation remains pending.
 - **PS5 presentation.** Custom home-screen artwork and selection music, plus PS5 naming during QR login.
 - **A self-contained install.** The PS5 serves its own browser UI and loads the bundled helper.
   The title dynamically finds `webui/` beside `eboot.bin` on internal storage, an M.2 SSD or USB drives.
