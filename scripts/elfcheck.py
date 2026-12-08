@@ -15,8 +15,8 @@ If a payload has been stripped, `e_shoff` and `e_shnum` are both 0, so `size` is
 it inside the loader's process. Sending a stripped payload is therefore not merely
 useless -- it can corrupt the loader.
 
-So: a payload is rejected unless it has section headers. See docs/KNOWN_ISSUES.md
-KI-002.
+So: a payload is rejected unless it has section headers. See "Find the output"
+in docs/BUILD.md.
 
 This module has no third-party dependencies. If `pyelftools` happens to be
 installed, `describe()` adds section-level detail, but nothing requires it.

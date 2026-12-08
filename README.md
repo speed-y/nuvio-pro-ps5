@@ -47,7 +47,7 @@ Their work made this possible. This fork preserves their history, credits and li
 
 The interface still uses the PS5 system browser. Playback uses native EVO code with hardware video decoding and audio output.
 Controller support is the focus, but system-pointer suppression remains unresolved and the latest combined build still needs console testing.
-See [Validation](docs/VALIDATION.md) for tested builds, known failures and pending checks.
+Pull requests record console test results for each build.
 
 ## Start here
 
@@ -177,7 +177,7 @@ It's still a media player. The classification is a workaround for that home-scre
 ## Requirements and codec support
 
 - Firmware recognized by SDK v0.43, ShadowMount and the current boot's ELF loader on port 9021.
-- Personally tested on **12.70** only. Other SDK-recognized firmware versions need community testing. See [Validation](docs/VALIDATION.md) for build-specific evidence.
+- Personally tested on **12.70** only. Other SDK-recognized firmware versions need community testing.
 - Use FTP for manual installation and updates.
 - Software AV1 through dav1d is not included.
 - Build from source on Linux or macOS. See [Build](docs/BUILD.md) for the host tools.
@@ -186,14 +186,13 @@ It's still a media player. The classification is a workaround for that home-scre
 
 | Task | Guide |
 |---|---|
-| Install, start or update Nuvio Pro | [Operations](docs/OPERATIONS.md) |
-| Build the port | [Build](docs/BUILD.md) |
+| Install, start or update Nuvio Pro | [Start here](#start-here) |
+| Build the port, or install and test a development build | [Build](docs/BUILD.md) |
 | Understand the browser and native player | [Architecture](docs/ARCHITECTURE.md) |
-| Check what the console tests establish | [Validation](docs/VALIDATION.md) |
 | Cut a release | [Release](docs/RELEASE.md) |
 | Diagnose a failure or restore files | [Troubleshooting](docs/TROUBLESHOOTING.md) |
-| Change code or documentation | [Contributing](docs/CONTRIBUTING.md) |
-| Find a term or source | [Glossary](docs/GLOSSARY.md), [Sources](docs/SOURCES.md) |
+| Change code or documentation, or find a term | [Contributing](docs/CONTRIBUTING.md) |
+| Find a source, pin or licence | [Sources](docs/SOURCES.md) |
 
 ## Contribute
 
@@ -223,7 +222,7 @@ With my permission, an agent on my Mac installed console builds and verified the
 I set the direction, choose features and assets, authorize console operations and test behavior on my PS5.
 That does not mean every line has independent human review or a security audit.
 Passing builds, tests and installation hashes do not prove that everything works on a console.
-[Validation](docs/VALIDATION.md) separates those checks from actual hardware results.
+Pull requests record actual hardware results separately from those checks.
 
 The background came from Gemini after AI-assisted prompt iteration. I supplied the music WAV as a ChatGPT-created track.
 Amp resized and converted the artwork, adjusted the audio level and converted the music to looped ATRAC9.

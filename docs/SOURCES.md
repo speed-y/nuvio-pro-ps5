@@ -30,7 +30,7 @@ remains unsupported. The GPL-3.0 `ps5-homebrew-ui` kit unpacks under
 
 ### SDK firmware checks
 
-[SOURCE-VERIFIED] SDK v0.43's source tag resolves to `d9c9519116944a7f1c22d262012c53b80b3520b7`.
+SDK v0.43's source tag resolves to `d9c9519116944a7f1c22d262012c53b80b3520b7`.
 These files explain firmware initialization in the unchanged, checksum-pinned SDK input:
 
 | Reference | Locally recorded SHA-256 |
@@ -74,7 +74,7 @@ The Stremio source pin is a comparison reference. Nuvio does not copy its
 | [ASD-STE100 skill](https://github.com/danyuchn/asd-ste100-skill/tree/7d4a135a199a5d7447c4886bcd7ffe742a627bc9) | `7d4a135a199a5d7447c4886bcd7ffe742a627bc9` |
 | [Humanizer](https://github.com/blader/humanizer/tree/225a6f39ac85f76ee48dbad772ea4abe4ed6c9d8) | `225a6f39ac85f76ee48dbad772ea4abe4ed6c9d8` |
 
-Writing reference retrieval date: 2026-10-01. See [Writing](WRITING.md) for their
+Writing reference retrieval date: 2026-10-01. See [Contributing](CONTRIBUTING.md#writing-rules) for their
 scope and limits.
 
 ## Distribution
@@ -85,7 +85,7 @@ record.
 
 ## Signing implementation reference
 
-[SOURCE-VERIFIED] Retrieved on 2026-10-09:
+Retrieved on 2026-10-09:
 [kstuff FSELF authentication handling](https://github.com/EchoStretch/kstuff/blob/d44a25400ecfab7e31afe9eb2c7c7c99770e8f56/ps5-kstuff/uelf/fself.c).
 `is_header_fself` reads the embedded 136-byte authentication record.
 `try_handle_fself_trap` uses it when present, otherwise selecting a default profile.
@@ -96,7 +96,7 @@ the checksum-pinned SDK v0.43 archive. The port uses no kstuff source code.
 
 ## Hardware source
 
-[Validation](VALIDATION.md) records the portable console evidence. The original
+Pull requests record console results. The original
 session record stays in the private development workspace. Raw console logs and
 private settings are not publication inputs. Use filtered excerpts with exact
 artifact identities.
@@ -121,7 +121,26 @@ The one-time audio conversion uses the proprietary encoder bundled with
 The owner's approval covers this local conversion, not redistribution of the encoder.
 The encoder's redistribution permission remains unverified.
 No encoder executable or DLL belongs in source or title packages.
-See [Validation](VALIDATION.md#home-screen-background-and-music-2026-10-31) for commands, checksums and test limits.
+
+| Input or prepared media | SHA-256 |
+|---|---|
+| Supplied JPEG | `781709b2d147fc2c5155485026eabd7c46ea3adb39657d418efbf0fd5f7b9b23` |
+| Supplied WAV | `d4f4cc41f529b941385f9a23ff04fa48d7722b8267bcf5f6bf29876baa8b20ec` |
+| Prepared `assets/launch.png` | `cfb06aa5c23cd5c582acb838ac66e8ac0a8d2a0a83983b5f8b9735a3eeecbe31` |
+| Prepared `assets/launch.dds` | `0a6fad7b3551c720e6a2db76893b30da7b32d6f2396b73a5553a64d26e2e0ab1` |
+| Prepared `assets/snd0.at9` | `e6f759ccca6db6fbf82351933d0f69d02ff80fa969ecef4eeceb633b8b9a613f` |
+| DirectXTex `may2026` texconv | `dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06` |
+| AT9 and AT3 Converter 2.7 archive | `4b4e2c598a60fa0447c1b67423443a4d4f58d5133543c79dc1d1f9e642c4d383` |
+| Locally used PS4 encoder | `8228fbd4ea5552a1ea80ca8304c09104423d142313d6d80ea49d63c048c8d00b` |
+
+The media preparation used these commands, with temporary paths shortened:
+
+```sh
+magick supplied.jpeg -resize '3840x2160^' -gravity center -extent 3840x2160 -strip PNG24:launch.png
+wine64 texconv.exe -nologo -y -f BC7_UNORM -m 1 -dx10 -nogpu -o output launch.png
+ffmpeg -i supplied.wav -af volume=-11.53dB -ar 48000 -ac 2 -c:a pcm_s16le -map_metadata -1 input.wav
+wine PS4_at9tool.exe -e -br 192 -fs 48000 -wholeloop input.wav snd0.at9
+```
 
 ## Native TV-remote contract
 
