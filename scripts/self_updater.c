@@ -255,7 +255,7 @@ static bool open_permissions_depth(const char *path, unsigned depth)
     path_kind_t k = path_kind(path);
     if ((k != KIND_DIR && k != KIND_FILE) || depth > 32) return false;
     if (chmod(path, 0777) != 0) return false;
-    (void)chown(path, 0, 0); /* best effort; mode 0777 is what prevents EACCES */
+    if (chown(path, 0, 0) != 0) {} /* best effort; mode 0777 is what prevents EACCES */
     if (k == KIND_FILE) return true;
     DIR *dir = opendir(path);
     if (!dir) return false;
