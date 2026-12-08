@@ -357,6 +357,9 @@ int main(void) {
     check("a < b and c > d");
     check("{\\i1}Ass\\NLine\\htwo{\\i0}");
     check("<00:01:02.500>Timed");
+    check("&amp;lt;i&amp;gt;Double&amp;lt;/i&amp;gt;");
+    check("&#060;i&#062;Numeric&#x003C;/i&#x003E;");
+    check("< i >Spaced</ i >");
     return 0;
 }
 '''
@@ -384,7 +387,47 @@ int main(void) {
                 'a < b and c > d',
                 'Ass\\nLine two',
                 'Timed',
+                'Double',
+                'Numeric',
+                'Spaced',
             ])
+
+    def test_osd_caption_word_wrap_keeps_long_lines_within_1560px(self):
+        osd = native_subtitles.patch_osd_source(source_file('ui_kit/src/evo_hui_osd.cpp'))
+        wrap_fn = region(osd, 'std::vector<std::string> wrap_caption_lines(', '\n\nstd::vector<std::string> split_lines(')
+        harness = r'''
+#include <cassert>
+#include <cstddef>
+#include <string>
+#include <vector>
+namespace ui {
+struct FontRef {
+    float measure(const std::string &s, float sz) const {
+        return static_cast<float>(s.size()) * (sz * 0.6f);
+    }
+};
+}
+''' + wrap_fn + r'''
+int main() {
+    ui::FontRef font;
+    // 70 ASCII chars at sz=50 => 2100 px (> 1560 px): must wrap into >= 2 lines <= 1560 px.
+    std::string long_line = "This is a long subtitle cue that would clip off screen without wrapping.";
+    auto wrapped = wrap_caption_lines(font, {long_line}, 50.0f, 1560.0f);
+    assert(wrapped.size() >= 2);
+    for (const auto &l : wrapped) assert(font.measure(l, 50.0f) <= 1560.0f);
+    // Explicit multi-line cues remain separate paragraphs.
+    auto two = wrap_caption_lines(font, {"Line one", "Line two"}, 50.0f, 1560.0f);
+    assert(two.size() == 2 && two[0] == "Line one" && two[1] == "Line two");
+    // Unbroken long token wraps at codepoint boundaries without overflowing.
+    std::string unbroken(80, 'W');
+    auto broken = wrap_caption_lines(font, {unbroken}, 50.0f, 1560.0f);
+    assert(broken.size() >= 2);
+    for (const auto &l : broken) assert(font.measure(l, 50.0f) <= 1560.0f);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            compile_run(harness, tmp, cpp=True)
 
     def test_overlapping_external_and_embedded_cues_and_pgs_multirect(self):
         if not shutil.which('pkg-config'):
@@ -615,14 +658,18 @@ int main(int argc,char **argv){
     def test_adapter_rejects_repeat_or_drift_before_writing(self):
         subtitle = source_file('media/src/evo_subtitle.c')
         controller = source_file('core/src/services/PlaybackController.cpp')
+        osd = source_file('ui_kit/src/evo_hui_osd.cpp')
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp)
             s = app / 'media/src/evo_subtitle.c'
             c = app / 'core/src/services/PlaybackController.cpp'
+            o = app / 'ui_kit/src/evo_hui_osd.cpp'
             s.parent.mkdir(parents=True)
             c.parent.mkdir(parents=True)
+            o.parent.mkdir(parents=True)
             s.write_text(subtitle)
             c.write_text(controller.replace(native_subtitles.REMOTE_WRITE, 'changed'))
+            o.write_text(osd)
             with self.assertRaises(RuntimeError):
                 native_subtitles.patch_native(app)
             self.assertEqual(s.read_text(), subtitle)

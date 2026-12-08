@@ -206,7 +206,9 @@ int main() {
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp)
             for relative in ('media/src/evo_audio_out.c', 'media/include/evo_audio_out.h',
-                             'media/src/evo_demux.c', 'core/src/services/PlaybackController.cpp',
+                             'media/src/evo_demux.c', 'media/src/evo_playback.c', 'media/include/evo_playback.h',
+                             'pp/src/pp_playback.c', 'pp/include/pp_playback.h',
+                             'core/src/services/PlaybackController.cpp',
                              'core/src/Application.cpp', 'core/include/evo/screens/AudioTrackPickerScreen.hpp'):
                 path = app / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -372,7 +374,8 @@ int main() {
             app = Path(tmp)
             for relative in ('media/src/evo_audio_out.c', 'media/include/evo_audio_out.h',
                              'media/src/evo_demux.c', 'media/src/evo_playback.c',
-                             'media/include/evo_playback.h', 'core/src/services/PlaybackController.cpp',
+                             'media/include/evo_playback.h', 'pp/src/pp_playback.c', 'pp/include/pp_playback.h',
+                             'core/src/services/PlaybackController.cpp',
                              'core/src/screens/PlayerScreen.cpp', 'core/include/evo/screens/PlayerScreen.hpp',
                              'core/src/Application.cpp', 'core/include/evo/screens/AudioTrackPickerScreen.hpp',
                              'include/evo_webui.h', 'src/evo_webui.c',
@@ -532,6 +535,85 @@ int main(void) {
     video_video_pending_pkt = NULL;
     assert(drain_step() == 0);
     assert(flush_sends == 2 && s_video_drained == 1);
+    return 0;
+}
+'''
+            compile_run(harness, tmp, cpp=False, extra_flags=['-pthread'])
+
+    def test_post_seek_av_sync_offset_and_rearm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp)
+            for relative in ('media/src/evo_audio_out.c', 'media/include/evo_audio_out.h',
+                             'media/src/evo_demux.c', 'media/src/evo_playback.c', 'media/include/evo_playback.h',
+                             'pp/src/pp_playback.c', 'pp/include/pp_playback.h',
+                             'core/src/services/PlaybackController.cpp',
+                             'core/src/Application.cpp', 'core/include/evo/screens/AudioTrackPickerScreen.hpp'):
+                path = app / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source_file(relative))
+            native_playback.patch_native(app)
+            pb_c = (app / 'media/src/evo_playback.c').read_text()
+            offset_fn = 'double evo_av_audio_pts_offset_sec(void)' + pb_c.split(
+                'double evo_av_audio_pts_offset_sec(void)', 1)[1].split('\n}', 1)[0] + '\n}'
+            master_fn = 'int64_t evo_audio_master_media_us(void *user)' + pb_c.split(
+                'int64_t evo_audio_master_media_us(void *user)', 1)[1].split('\n}', 1)[0] + '\n}'
+            pp_c = (app / 'pp/src/pp_playback.c').read_text()
+            rearm_fn = 'void pp_playback_rearm_seek_discard(' + pp_c.split(
+                'void pp_playback_rearm_seek_discard(', 1)[1].split('\n}', 1)[0] + '\n}'
+            audio_c = (app / 'media/src/evo_audio_out.c').read_text()
+            self.assertIn('evo_av_audio_pts_offset_sec()', audio_c)
+            self.assertIn('(pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts', audio_c)
+            demux_c = (app / 'media/src/evo_demux.c').read_text()
+            self.assertIn('if (g_pp_pb.active && video_stream_index >= 0) {\n            pp_playback_rearm_seek_discard(', demux_c)
+            self.assertLess(demux_c.index('pp_playback_rearm_seek_discard('), demux_c.index('evo_vdec_flush(g_vdec)'))
+            harness = r'''
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+static int audio_stream_index = 1, audio_handle = 1, s_audio_delay_ms = 0;
+static double audio_clock_seconds = 0.0, first_video_pts_seconds = -1.0, first_audio_pts_seconds = -1.0;
+typedef struct { int paused; } pp_clock;
+typedef struct {
+    pp_clock clock;
+    pthread_mutex_t *lock;
+    int64_t display_pts_us, next_pts_us, prev_pts_us, seek_target_us;
+    int seek_discarding, hold_valid;
+} pp_playback;
+static int g_hold_snapshots = 0;
+static int hold_snapshot(pp_playback *pb) { (void)pb; ++g_hold_snapshots; return 1; }
+static pthread_mutex_t *mtx(pp_playback *pb) { return pb->lock; }
+static void pp_clock_pause(pp_clock *c) { c->paused = 1; }
+''' + offset_fn + '\n' + master_fn + '\n' + rearm_fn + r'''
+int main(void) {
+    // Post-seek mux skew: first video at 100.0s, first kept audio at 100.45s, audio played 1.0s => 101.45s.
+    first_video_pts_seconds = 100.0;
+    first_audio_pts_seconds = 100.45;
+    audio_clock_seconds = 1.0;
+    assert(fabs(evo_av_audio_pts_offset_sec() - 0.45) < 1e-6);
+    assert(evo_audio_master_media_us(NULL) == 101450000LL);
+    // Negative mux skew (audio starts 0.35s earlier than first kept video frame).
+    first_audio_pts_seconds = 99.65;
+    assert(fabs(evo_av_audio_pts_offset_sec() + 0.35) < 1e-6);
+    assert(evo_audio_master_media_us(NULL) == 100650000LL);
+    // Wildly divergent audio epoch (>30s) falls back to 0 offset instead of freezing.
+    first_audio_pts_seconds = 5000.0;
+    assert(evo_av_audio_pts_offset_sec() == 0.0);
+    assert(evo_audio_master_media_us(NULL) == 101000000LL);
+    // Backward-seek re-arm restores seek_discarding, re-snapshots hold_valid, and clears stale pre-seek display_pts_us.
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pp_playback pb = {0};
+    pb.lock = &lock;
+    pb.display_pts_us = 120040000LL;
+    pb.next_pts_us = 120080000LL;
+    pb.prev_pts_us = 120000000LL;
+    pb.seek_discarding = 0; // Cleared by an in-flight pre-seek frame before park.
+    pb.hold_valid = 0;      // Also cleared by that pre-seek frame.
+    pp_playback_rearm_seek_discard(&pb, 110000000LL);
+    assert(pb.seek_discarding == 1 && pb.seek_target_us == 110000000LL);
+    assert(pb.hold_valid == 1 && g_hold_snapshots == 1);
+    assert(pb.display_pts_us == -1 && pb.next_pts_us == -1 && pb.prev_pts_us == -1);
+    assert(pb.clock.paused == 1);
     return 0;
 }
 '''

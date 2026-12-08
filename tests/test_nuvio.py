@@ -317,19 +317,29 @@ static void respond(int fd, const char *status, const char *type, const char *bo
     last_body[n] = 0;
 }
 static void tlog(const char *fmt, ...) { (void)fmt; }
+static int g_remote_glyphs = 0;
 int nuvio_remote_menu_seen(void) { return 0; }
+int nuvio_remote_glyphs(void) { return g_remote_glyphs; }
 static void evo_webui_controller(int options, int menu, int direction, int shortcut);
 ''' + emitted.split('static char s_hook_profile[16];', 1)[1] + r'''
 int main(void) {
     evo_webui_controller(0, 0, 2, 5);
     serve_evo(0, "/evo/controller");
     assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":1,\"shortcut\":5"));
+    assert(strstr(last_body, "\"remote\":0"));
+    g_remote_glyphs = 1;
+    evo_webui_controller(0, 0, 0, 8);
+    serve_evo(0, "/evo/controller");
+    assert(strstr(last_body, "\"keyboard\":2,\"shortcut\":8,\"remote\":1"));
     evo_webui_controller(0, 0, 0, 6);
     serve_evo(0, "/evo/controller");
-    assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":2,\"shortcut\":6"));
-    evo_webui_controller(0, 0, 9, 7);
+    assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":3,\"shortcut\":6"));
+    evo_webui_controller(0, 0, 0, 7);
     serve_evo(0, "/evo/controller");
-    assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":2,\"shortcut\":6"));
+    assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":4,\"shortcut\":7"));
+    evo_webui_controller(0, 0, 9, 9);
+    serve_evo(0, "/evo/controller");
+    assert(strstr(last_body, "\"navigation\":1,\"direction\":2,\"keyboard\":4,\"shortcut\":7"));
     return 0;
 }
 '''
@@ -355,7 +365,8 @@ int main(void) {
         script = r"""
 const fs=require('fs'),vm=require('vm'),assert=require('assert');
 let request,timer,modal=false,hasFocus=false,currentRoute='detail',nowMs=1000,nowSpy;
-const events=[],keys=[],clicks=[],windowListeners={};
+const events=[],keys=[],clicks=[],devices=[],dialogs=[],windowListeners={},docListeners={};
+let holdActionHandled=false;
 function makeControl(attrs={}){
   const classes=new Set(attrs.classes||[]);
   return {isConnected:true,disabled:false,dataset:attrs.dataset||{},
@@ -385,16 +396,23 @@ const screenContainer={isConnected:true,disabled:false,scrollTop:0,
   querySelectorAll(s){return s.includes('series-season-btn')?[s1,s2]:[];}};
 const document={hidden:false,activeElement:null,
   body:{classList:{contains:()=>modal},dispatchEvent:e=>keys.push(['body',e.type,e.key,e.keyCode])},
-  addEventListener(){},querySelector:()=>null,querySelectorAll:()=>[]};
+  addEventListener:(n,fn)=>{docListeners[n]=fn;},querySelector:()=>null,querySelectorAll:()=>[]};
 const RealDate=Date;
 class FakeDate extends RealDate{static now(){return nowMs;}}
-const context={__NUVIO_PS5__:true,Date:FakeDate,document,
+let currentDevice='controller';
+const context={__NUVIO_PS5__:true,Date:FakeDate,performance:{now:()=>nowMs},document,
   Event:class{constructor(type){this.type=type;}},
   CustomEvent:class{constructor(type,init){this.type=type;this.detail=init.detail;}},
   KeyboardEvent:class{constructor(type,init){Object.assign(this,init);this.type=type;this.keyCode=0;this.which=0;}},
-  Router:{getCurrent:()=>currentRoute,getCurrentScreen:()=>({container:screenContainer})},
+  NuvioDialog:class{constructor(opts){this.opts=opts;}mount(){dialogs.push([this.opts.title,this.opts.subtitle]);return this;}destroy(){}},
+  Router:{getCurrent:()=>currentRoute,getCurrentScreen:()=>({container:screenContainer,
+    isHomeHoldTarget:()=>holdActionHandled,
+    openHoldMenuForNode:()=>clicks.push('itemActions')})},
   initPs5SearchKeyboard(){},requestPs5SearchKeyboard(){},
-  window:{__evoHook:true,addEventListener:(n,fn)=>{windowListeners[n]=fn;},
+  inputDevice:()=>currentDevice,noteRemoteMenu(){},
+  window:{__evoHook:true,
+          __nuvioNoteInput:(d)=>{currentDevice=d;devices.push(d);},
+          addEventListener:(n,fn)=>{windowListeners[n]=fn;},
           dispatchEvent:e=>events.push(e.detail?e.type+':'+e.detail:e.type)},
   setTimeout:fn=>{timer=fn;},XMLHttpRequest:class{constructor(){request=this;}open(){}send(){}}};
 vm.createContext(context);
@@ -431,6 +449,48 @@ windowListeners.keydown({key:'F6',keyCode:117,preventDefault(){},stopImmediatePr
 assert.equal(clicks.at(-1),'season2');
 windowListeners.keydown({key:'F6',keyCode:117,preventDefault(){},stopImmediatePropagation(){}});
 assert.equal(clicks.length,5);
+// Native /evo/controller remote flag switches web UI device on edges without clobbering browser detection.
+devices.length=0;
+nowMs+=250;poll({options:2,menu:2,navigation:3,keyboard:7,shortcut:6,remote:1});
+assert.equal(devices.at(-1),'remote');
+nowMs+=250;poll({options:2,menu:2,navigation:3,keyboard:7,shortcut:6,remote:0});
+assert.equal(devices.at(-1),'controller');
+currentDevice='remote';devices.length=0;
+nowMs+=250;poll({options:2,menu:2,navigation:3,keyboard:7,shortcut:6,remote:0});
+assert.equal(devices.length,0);
+// Shortcut 7 (Square / Display) refreshes streams once even when browser F2 arrives alongside native poll.
+currentRoute='stream';nowMs+=250;poll({options:2,menu:2,navigation:3,keyboard:8,shortcut:7,remote:1});
+assert.equal(clicks.at(-1),'refreshStreams');
+const clicksBeforeDup=clicks.length;
+windowListeners.keydown({key:'F2',keyCode:113,preventDefault(){},stopImmediatePropagation(){}});
+assert.equal(clicks.length,clicksBeforeDup);
+// Shortcut 8 (Hold OK) opens item actions, suppresses only the single release click, and falls back to controller menu.
+currentRoute='home';holdActionHandled=true;nowMs+=250;poll({options:2,menu:2,navigation:3,keyboard:9,shortcut:8,remote:1});
+assert.equal(clicks.at(-1),'itemActions');
+let stopped=false;
+context.window.__nuvioPs5Activate({isTrusted:true,button:0,preventDefault(){stopped=true;},stopImmediatePropagation(){}});
+assert.equal(stopped,true);
+// Subsequent click immediately after the suppressed release click is NOT swallowed.
+let secondStopped=false;
+keys.length=0;
+context.window.__nuvioPs5Activate({isTrusted:true,button:0,preventDefault(){secondStopped=true;},stopImmediatePropagation(){}});
+assert.equal(secondStopped,true); // Redirects to focused node Enter rather than dropping.
+assert.ok(keys.some(k=>k[2]==='Enter'));
+(async()=>{
+  await new Promise(r=>setImmediate(r));
+  holdActionHandled=false;dialogs.length=0;nowMs+=1000;
+  poll({options:2,menu:2,navigation:3,keyboard:10,shortcut:8,remote:1});
+  await new Promise(r=>setImmediate(r));
+  assert.equal(dialogs.at(-1)[0],'Controller menu');
+  assert.ok(dialogs.at(-1)[1].includes('Hold OK'));
+  // WebTV ChannelUp/ChannelDown switches seasons when delivered via browser keydown.
+  currentRoute='detail';nowMs+=250;
+  windowListeners.keydown({key:'ChannelDown',keyCode:428,preventDefault(){},stopImmediatePropagation(){}});
+  assert.equal(clicks.at(-1),'season1');
+  nowMs+=250;
+  windowListeners.keydown({key:'ChannelUp',keyCode:427,preventDefault(){},stopImmediatePropagation(){}});
+  assert.equal(clicks.at(-1),'season2');
+})().catch(e=>{console.error(e);process.exit(1);});
 """
         subprocess.run([node, '-e', script, str(APP/'ps5-navigation.js')], check=True, timeout=10)
 

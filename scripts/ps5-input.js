@@ -33,7 +33,7 @@
     var remoteKey = typeof key === 'string' && (
       key.indexOf('Media') === 0 || key.indexOf('Audio') === 0 ||
       key.indexOf('ColorF') === 0 || key.indexOf('Channel') === 0 ||
-      key === 'ContextMenu' || key === 'Guide' || key === 'Subtitle'
+      key === 'ContextMenu' || key === 'Guide' || key === 'Subtitle' || key === 'Info'
     );
     if (remoteKey) window.__nuvioNoteInput('remote', performance.now());
   }, true);

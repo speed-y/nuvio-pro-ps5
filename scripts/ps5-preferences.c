@@ -149,7 +149,7 @@ static int usable_subtitle(AVStream *st)
     if (!st || !st->codecpar || st->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE) return 0;
     enum AVCodecID id = st->codecpar->codec_id;
     return (prospero_embedded_subtitle_supported(id) || prospero_embedded_subtitle_is_bitmap(id)) &&
-           (id == AV_CODEC_ID_SUBRIP || avcodec_find_decoder(id));
+           (id == AV_CODEC_ID_SUBRIP || id == AV_CODEC_ID_SRT || id == AV_CODEC_ID_TEXT || avcodec_find_decoder(id));
 }
 
 /* Same conditional as applyStartupSubtitlePreference: forced-only applies

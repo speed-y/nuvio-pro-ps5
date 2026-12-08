@@ -277,9 +277,10 @@ void EvoRmlApp::RenderNuvio(uint32_t* framebuffer, int width, int height, const 
                     evo_input_fired(&browserSticks, EVO_ACT_LEFT) ? 4 : 0;
                 evo_webui_controller(pressed & PadButtons::Options,
                                      pressed & PadButtons::Triangle, direction,
-                                     pressed & PadButtons::R2 ? 2 : (pressed & PadButtons::L3 ? 1 :
+                                     pressed & PadButtons::Square ? 7 :
+                                     (pressed & PadButtons::R2 ? 2 : (pressed & PadButtons::L3 ? 1 :
                                      (pressed & PadButtons::L1 ? 3 : (pressed & PadButtons::R1 ? 4 :
-                                     (pressed & PadButtons::L2 ? 5 : (pressed & PadButtons::TouchPad ? 6 : 0))))));''')
+                                     (pressed & PadButtons::L2 ? 5 : (pressed & PadButtons::TouchPad ? 6 : 0)))))));''')
     h=app/'include/evo_webui.h'
     h.write_text(h.read_text()+'\n#ifdef __cplusplus\nextern "C"\n#endif\nvoid evo_webui_controller(int options, int menu, int direction, int shortcut);\n')
     replace(application,'std::atomic<bool> g_web_done{false};','std::atomic<bool> g_web_done{false};\nbool g_nuvio_preparing = false;')
@@ -1022,7 +1023,7 @@ def patch_pin_render_overlay(text):
     hint_old = '<div class="profile-pin-back-hint">${escapeHtml(PROFILE_PIN_TEXT.back)}</div>'
     hint_new = '''<div class="profile-pin-back-hint">${globalThis.__NUVIO_PS5__
                   ? `<div class="ps5-pin-controls">${[["Dpad", "Navigate"], ["Cross", "Select"], ["Square", "Backspace"], ["Circle", "Cancel"]]
-                      .map(([glyph, label]) => `<span class="ps5-control-hint"><span class="ps5-control-glyph" aria-hidden="true">${ps5GlyphSvg(glyph)}</span><span>${label}</span></span>`)
+                      .map(([glyph, label]) => `<span class="ps5-control-hint"><span class="ps5-control-glyph" data-ps5-glyph="${glyph}" aria-hidden="true">${ps5GlyphSvg(glyph)}</span><span>${label}</span></span>`)
                       .join("")}</div>`
                   : escapeHtml(PROFILE_PIN_TEXT.back)}</div>'''
     if text.count(imp_old) != 1 or text.count(hint_old) != 1:
@@ -1041,9 +1042,9 @@ def patch_pin_submit_keydown(text):
         return true;
       }'''
     new = '''      if (code === 8 || code === 46 || key === "Backspace" || key === "Delete" ||
-          (globalThis.__NUVIO_PS5__ && (code === 113 || key === "F2"))) {
+          (globalThis.__NUVIO_PS5__ && (code === 113 || key === "F2" || key === "Info"))) {
         event?.preventDefault?.();
-        if (event?.repeat && (code === 113 || key === "F2")) {
+        if (event?.repeat && (code === 113 || key === "F2" || key === "Info")) {
           return true;
         }
         if (!this.isPinOperationInProgress && this.pinValue) {
@@ -2127,17 +2128,18 @@ def patch_controller_hook(source):
     anchor='static char s_hook_profile[16];'
     if source.count(anchor)!=1:
         raise RuntimeError('Pinned controller state anchor changed')
-    source=source.replace(anchor, anchor+'\nstatic uint32_t s_controller_options, s_controller_menu, s_controller_navigation, s_controller_keyboard;\nstatic int s_controller_direction, s_controller_shortcut;\nint nuvio_remote_menu_seen(void);')
+    source=source.replace(anchor, anchor+'\nstatic uint32_t s_controller_options, s_controller_menu, s_controller_navigation, s_controller_keyboard;\nstatic int s_controller_direction, s_controller_shortcut;\nint nuvio_remote_menu_seen(void);\nint nuvio_remote_glyphs(void);')
     anchor='    } else if (!strncmp(path, "/evo/close", 10)) {'
     if source.count(anchor)!=1:
         raise RuntimeError('Pinned controller endpoint anchor changed')
     source=source.replace(anchor, '''    } else if (!strcmp(path, "/evo/controller")) {
-        char body[192];
+        char body[224];
         pthread_mutex_lock(&s_mx);
-        int n = snprintf(body, sizeof body, "{\\"options\\":%u,\\"menu\\":%u,\\"navigation\\":%u,\\"direction\\":%d,\\"keyboard\\":%u,\\"shortcut\\":%d,\\"remoteMenu\\":%u}",
+        int n = snprintf(body, sizeof body, "{\\"options\\":%u,\\"menu\\":%u,\\"navigation\\":%u,\\"direction\\":%d,\\"keyboard\\":%u,\\"shortcut\\":%d,\\"remote\\":%u,\\"remoteMenu\\":%u}",
                          (unsigned)s_controller_options, (unsigned)s_controller_menu,
                          (unsigned)s_controller_navigation, s_controller_direction,
                          (unsigned)s_controller_keyboard, s_controller_shortcut,
+                         (unsigned)nuvio_remote_glyphs(),
                          (unsigned)nuvio_remote_menu_seen());
         pthread_mutex_unlock(&s_mx);
         respond(fd, "200 OK", "application/json", body, (size_t)n);
@@ -2151,7 +2153,7 @@ void evo_webui_controller(int options, int menu, int direction, int shortcut) {
         ++s_controller_navigation;
         s_controller_direction = direction;
     }
-    if (shortcut >= 1 && shortcut <= 6) {
+    if (shortcut >= 1 && shortcut <= 8) {
         ++s_controller_keyboard;
         s_controller_shortcut = shortcut;
     }

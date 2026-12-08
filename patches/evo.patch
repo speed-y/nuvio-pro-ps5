@@ -317,7 +317,7 @@
  } PS5_PadData;
  
  static_assert(offsetof(PS5_PadData, touchData) == 52, "touchData offset mismatch");
-@@ -134,6 +139,514 @@
+@@ -134,6 +139,560 @@
  extern int screen;
  long long now_ms(void);
  }
@@ -414,6 +414,10 @@
 +    bool openChapters = false;
 +    bool hadPress = false;
 +    bool sawMenu = false;
++    bool wasBrowser = false;
++    bool holdingBrowserOk = false;
++    bool browserHoldOk = false;
++    uint64_t browserOkDownAt = 0;
 +    uint32_t trackedButtons = 0;
 +    uint8_t trackedCode = 0;
 +    uint32_t suppressButtons = 0;
@@ -593,6 +597,11 @@
 +    uint32_t buttons() const { return previous; }
 +    bool pressed() const { return hadPress; }
 +    bool menuSeen() const { return sawMenu; }
++    bool consumeBrowserHoldOk() {
++        const bool v = browserHoldOk;
++        browserHoldOk = false;
++        return v;
++    }
 +
 +    void shutdown() {
 +        detach();
@@ -603,6 +612,9 @@
 +        if (menuOpen || learn) toast_dismiss();
 +        menuOpen = false;
 +        holdingMenu = false;
++        holdingBrowserOk = false;
++        browserHoldOk = false;
++        wasBrowser = false;
 +        openChapters = false;
 +        suppressButtons = 0;
 +        suppressCode = 0;
@@ -645,9 +657,17 @@
 +
 +    uint32_t poll(bool browserOwnsInput, bool player, uint64_t now, bool modal = false) {
 +        hadPress = false;
-+        if (browserOwnsInput) {
-+            shutdown();
-+            return 0;
++        if (browserOwnsInput != wasBrowser) {
++            wasBrowser = browserOwnsInput;
++            if (menuOpen) {
++                menuOpen = false;
++                toast_dismiss();
++            }
++            holdingMenu = false;
++            holdingBrowserOk = false;
++            browserHoldOk = false;
++            waitNeutral = true;
++            previous = 0;
 +        }
 +        refreshLearn(now);
 +        if (handle <= 0) {
@@ -681,13 +701,14 @@
 +        if (code == 18 || code == 27 || (state.buttons & Options)) sawMenu = true;
 +        if (code != 0 && code != 13 && code != 15 && code != 18 && code != 43)
 +            bindCode = code;
-+        showLearn(code, state.buttons);
++        if (!browserOwnsInput) showLearn(code, state.buttons);
 +        if (waitNeutral) {
 +            if (!basic && !code) waitNeutral = false;
 +            trackedButtons = 0;
 +            trackedCode = 0;
 +            suppressButtons = 0;
 +            suppressCode = 0;
++            holdingBrowserOk = false;
 +            return previous = 0;
 +        }
 +        if (suppressButtons) {
@@ -704,6 +725,40 @@
 +        hadPress = ((basic & ~trackedButtons) != 0) || codeEdge;
 +        trackedButtons = basic;
 +        trackedCode = activeCode;
++        uint8_t act = 0, arg = 0, playerOnly = 1;
++        if (activeCode < 46) {
++            act = kKeys[activeCode].act;
++            arg = kKeys[activeCode].arg;
++            playerOnly = kKeys[activeCode].player;
++        }
++        if (saved[activeCode].used) {
++            act = saved[activeCode].act;
++            arg = saved[activeCode].arg;
++            playerOnly = saved[activeCode].player;
++        }
++        if (browserOwnsInput) {
++            // Browser retains D-pad, OK and Back; forward only non-browser
++            // shortcuts (CH+/CH-, Menu, Info, color keys) and detect Hold OK.
++            const bool okHeld = activeCode == 13 || ((basic & Cross) != 0);
++            if (okHeld) {
++                if (!holdingBrowserOk) { holdingBrowserOk = true; browserOkDownAt = now; }
++                else if (now - browserOkDownAt >= 700) {
++                    browserHoldOk = true;
++                    holdingBrowserOk = false;
++                    suppressButtons |= (basic & Cross);
++                    if (activeCode == 13) suppressCode = 13;
++                }
++            } else {
++                holdingBrowserOk = false;
++            }
++            const uint32_t bridgeMask = Options | Triangle | Square | L1 | R1 | L2 | R2 | L3 | TouchPad;
++            uint32_t out = basic & bridgeMask;
++            if (!playerOnly && act != ActPlay && act != ActPause && act != ActSeek &&
++                act != ActChapters && act != ActMenu) {
++                out |= maskFor(act) & bridgeMask;
++            }
++            return previous = out;
++        }
 +        if (menuOpen && (!player || modal)) {
 +            menuOpen = false;
 +            toast_dismiss();
@@ -721,17 +776,6 @@
 +            }
 +        } else if (!menuKey) {
 +            holdingMenu = false;
-+        }
-+        uint8_t act = 0, arg = 0, playerOnly = 1;
-+        if (activeCode < 46) {
-+            act = kKeys[activeCode].act;
-+            arg = kKeys[activeCode].arg;
-+            playerOnly = kKeys[activeCode].player;
-+        }
-+        if (saved[activeCode].used) {
-+            act = saved[activeCode].act;
-+            arg = saved[activeCode].arg;
-+            playerOnly = saved[activeCode].player;
 +        }
 +        if (player && !modal && act == ActMenu && codeEdge) openMenu();
 +        if (menuOpen) return menuFrame(activeCode, basic);
@@ -767,8 +811,8 @@
 +    {0, 0, 0}, /* unknown-17 unknown */
 +    {3, 0, 0}, /* menu sourced */
 +    {0, 0, 0}, /* unknown-19 unknown */
-+    {8, 1, 0}, /* previous sourced */
-+    {9, 1, 0}, /* next sourced */
++    {8, 0, 0}, /* previous sourced */
++    {9, 0, 0}, /* next sourced */
 +    {16, 1, 0}, /* play sourced */
 +    {4, 1, 0}, /* rewind sourced */
 +    {5, 1, 0}, /* fast-forward sourced */
@@ -780,13 +824,13 @@
 +    {7, 1, 0}, /* subtitle sourced */
 +    {11, 1, 0}, /* audio sourced */
 +    {0, 0, 0}, /* camera sourced */
-+    {20, 1, 0}, /* display sourced */
++    {13, 0, 0}, /* display sourced */
 +    {0, 0, 0}, /* unknown-34 unknown */
 +    {0, 0, 0}, /* unknown-35 unknown */
-+    {9, 1, 0}, /* blue sourced */
-+    {11, 1, 0}, /* red sourced */
-+    {7, 1, 0}, /* green sourced */
-+    {12, 1, 0}, /* yellow sourced */
++    {21, 1, 0}, /* blue sourced */
++    {11, 0, 0}, /* red sourced */
++    {10, 0, 0}, /* green sourced */
++    {12, 0, 0}, /* yellow sourced */
 +    {0, 0, 0}, /* period sourced */
 +    {9, 0, 0}, /* channel-up sourced */
 +    {8, 0, 0}, /* channel-down sourced */
@@ -812,27 +856,29 @@
 +    {"back", 2, 0, 0},
 +    {"menu", 3, 0, 0},
 +    {"subtitles", 7, 0, 1},
-+    {"audio", 11, 0, 1},
-+    {"skip", 12, 0, 1},
-+    {"next", 9, 0, 1},
-+    {"previous", 8, 0, 1},
++    {"audio", 11, 0, 0},
++    {"skip", 12, 0, 0},
++    {"next", 9, 0, 0},
++    {"previous", 8, 0, 0},
 +    {"chapters", 21, 0, 1},
-+    {"info", 20, 0, 1},
++    {"info", 13, 0, 0},
 +    {"play", 16, 0, 1},
 +    {"pause", 17, 0, 1},
 +    {"rewind", 4, 0, 1},
 +    {"forward", 5, 0, 1},
-+    {"earlier", 10, 0, 1},
++    {"earlier", 10, 0, 0},
 +    {"later", 15, 0, 1},
 +    {"actions", 19, 0, 1},
 +};
 +const int NuvioTvRemote::kNameCount = sizeof(NuvioTvRemote::kNames) / sizeof(NuvioTvRemote::kNames[0]);
 +static NuvioTvRemote s_nuvioRemote;
++static std::atomic<int> s_nuvioRemoteGlyphs{0};
 +extern "C" int nuvio_remote_menu_seen(void) { return s_nuvioRemote.menuSeen() ? 1 : 0; }
++extern "C" int nuvio_remote_glyphs(void) { return s_nuvioRemoteGlyphs.load(std::memory_order_relaxed); }
  
  #ifndef EVO_PLAYER_VERSION
  #define EVO_PLAYER_VERSION "v0.13.5"
-@@ -224,8 +737,9 @@
+@@ -224,8 +783,9 @@
  }
  
  static void EnsureDataDirectories() {
@@ -844,7 +890,7 @@
  }
  
  /*
-@@ -545,6 +1059,7 @@
+@@ -545,6 +1105,7 @@
      if (m_shutdownDone)
          return;
      m_shutdownDone = true;
@@ -852,7 +898,7 @@
  
      m_running = false;
  
-@@ -616,15 +1131,17 @@
+@@ -616,15 +1177,17 @@
   * the page.
   */
  PlaybackSource g_web_src;
@@ -871,7 +917,7 @@
      g_web_done = true;
      return nullptr;
  }
-@@ -731,12 +1248,17 @@
+@@ -731,12 +1294,17 @@
  
      if (phase == 0) {
          char url[2048], title[256];
@@ -890,7 +936,7 @@
          g_web_done = false;
          g_web_ok = false;
          pthread_attr_t attr;
-@@ -754,6 +1276,7 @@
+@@ -754,6 +1322,7 @@
          if (!g_web_done)
              return;
          pthread_join(g_web_thread, nullptr);
@@ -898,7 +944,7 @@
          EVO_LOGI("web", "startPlaybackSource -> %s", g_web_ok ? "ok" : "failed");
          evo_boot_log_flush();
          if (!g_web_ok) {
-@@ -773,17 +1296,29 @@
+@@ -773,17 +1342,29 @@
          web_report("", 0.0);
      } else {
          IPlaybackController* pb = app.getPlaybackController();
@@ -929,7 +975,7 @@
              web_report("/Stopped", g_web_rep.lastPos);
              g_web_rep.on = false;
              evo_webui_playback_ended(seen_active ? 1 : 0);
-@@ -1179,6 +1714,7 @@
+@@ -1179,6 +1760,7 @@
              }
              if (++m_softCloseFrames > 150) {     /* ~2.5 s of presented frames */
                  evo_agc_runtime_wait_idle(500);
@@ -937,7 +983,7 @@
                  m_softClosed = true;
                  evo_boot_log("soft close: parked - GPU idle, display latched, "
                               "safe to close from the switcher");
-@@ -1191,7 +1727,7 @@
+@@ -1191,7 +1773,7 @@
                       * LoadExec "exit" did not: it left the old image mounted, and an
                       * updated .ffpfsc was never picked up on the next launch (#120).
                       * Both return only if refused; then we stay parked. */
@@ -946,7 +992,7 @@
                      if (appId > 0)
                          sceSystemServiceKillApp(appId, -1, 0, 0);
                      const int refused = sceSystemServiceLoadExec("exit", nullptr);
-@@ -1250,7 +1786,7 @@
+@@ -1250,7 +1832,7 @@
                  if (s_upd_t0.tv_sec == 0) s_upd_t0 = t;
                  if (t.tv_sec - s_upd_t0.tv_sec >= 8) {
                      s_upd_checked = true;
@@ -955,7 +1001,7 @@
                  }
              }
              /* A small card at the side, not a screen: it stays until the user
-@@ -1291,7 +1827,23 @@
+@@ -1291,7 +1873,23 @@
              }
          }
          evo_usb_remote_poll();
@@ -979,19 +1025,21 @@
          webui_playback_pump();
  
          /* Non-blocking: wakes the log writer thread. This was a blocking
-@@ -1384,7 +1936,41 @@
+@@ -1384,7 +1982,44 @@
          uint32_t held = 0;
          bool hasInput = false;
  
 -        if (m_padHandle >= 0 && scePadReadState(m_padHandle, &padData) == 0) {
 +        // Read the remote independently, even without a DualSense handle.
 +        const uint32_t previousRemote = s_nuvioRemote.buttons();
++        const bool webuiActive = evo_webui_active();
 +        const bool playerScreen = !evo_keyboard_is_open() && m_screenManager &&
 +            m_screenManager->getCurrentScreenId() == ScreenId::Player;
 +        const bool stillWatching = playerScreen &&
 +            static_cast<PlayerScreen*>(m_screenManager->getCurrentScreen())->isStillWatching();
-+        const uint32_t remoteButtons = s_nuvioRemote.poll(evo_webui_active(),
++        const uint32_t remoteButtons = s_nuvioRemote.poll(webuiActive,
 +            playerScreen, static_cast<uint64_t>(now_ms()), stillWatching);
++        const bool remoteBrowserHoldOk = webuiActive && s_nuvioRemote.consumeBrowserHoldOk();
 +        s_nuvioRemote.applyPlayer(playerScreen && !stillWatching);
 +        const bool controllerRead = m_padHandle >= 0 && scePadReadState(m_padHandle, &padData) == 0;
 +        static uint32_t lastController = 0;
@@ -1006,6 +1054,7 @@
 +            if (remoteEdge) { remoteGlyphs = true; glyphBlock = glyphNow + 200; }
 +            else if (controllerEdge) { remoteGlyphs = false; glyphBlock = glyphNow + 200; }
 +        }
++        s_nuvioRemoteGlyphs.store(remoteGlyphs ? 1 : 0, std::memory_order_relaxed);
 +        hui::ui::set_remote_glyphs(remoteGlyphs);
 +        hui::ui::set_remote_menu_seen(s_nuvioRemote.menuSeen());
 +        if (!controllerRead) {
@@ -1018,11 +1067,11 @@
 +        // Merge before EVO computes edges/repeats, not by a second dispatch.
 +        // Same-button overlap stays held until BOTH devices release it.
 +        padData.buttons |= remoteButtons;
-+        if (controllerRead || remoteButtons || previousRemote) {
++        if (controllerRead || remoteButtons || previousRemote || remoteBrowserHoldOk) {
              /*
               * Synthetic presses from the dev remote (`key <button>`), OR'd in
               * before anything reads the mask so they are indistinguishable
-@@ -1419,29 +2005,21 @@
+@@ -1419,29 +2054,21 @@
              m_rightStickX = (std::abs(rawRx) > kStickDeadzone) ? rawRx : 0.0f;
              m_rightStickY = (std::abs(rawRy) > kStickDeadzone) ? rawRy : 0.0f;
  
@@ -1067,7 +1116,7 @@
  
              // Synthesize directional repeat events into pressed mask
              if (evo_input_fired(&evo_pad_state, EVO_ACT_UP))    pressed |= PadButtons::Up;
-@@ -1532,7 +2110,7 @@
+@@ -1532,7 +2159,7 @@
                  r3IsChapters = true;
              /* #227: on the keyboard's PHONE LINK OFF card, R3 is Set port. */
              const bool r3ToKeyboard = (pressed & PadButtons::R3) && evo_keyboard_wants_r3();
@@ -1076,7 +1125,7 @@
                  EVO_LOGI("screenshot", "stick click pressed=%#010x", pressed);
                  evo_boot_log_flush();
                  std::string shotPath;
-@@ -1576,7 +2154,34 @@
+@@ -1576,7 +2203,36 @@
              }
  
              if (evo_webui_active()) {
@@ -1106,13 +1155,15 @@
 +                    evo_input_fired(&browserSticks, EVO_ACT_LEFT) ? 4 : 0;
 +                evo_webui_controller(pressed & PadButtons::Options,
 +                                     pressed & PadButtons::Triangle, direction,
-+                                     pressed & PadButtons::R2 ? 2 : (pressed & PadButtons::L3 ? 1 :
++                                     remoteBrowserHoldOk ? 8 :
++                                     (pressed & PadButtons::Square ? 7 :
++                                     (pressed & PadButtons::R2 ? 2 : (pressed & PadButtons::L3 ? 1 :
 +                                     (pressed & PadButtons::L1 ? 3 : (pressed & PadButtons::R1 ? 4 :
-+                                     (pressed & PadButtons::L2 ? 5 : (pressed & PadButtons::TouchPad ? 6 : 0))))));
++                                     (pressed & PadButtons::L2 ? 5 : (pressed & PadButtons::TouchPad ? 6 : 0))))))));
              } else if (evo_keyboard_is_open()) {
                  evo_keyboard_update();
                  if (pressed) {
-@@ -1622,6 +2227,9 @@
+@@ -1622,6 +2278,9 @@
  
          // 3. Determine if graphics needs to render/present
          bool isPlayer = (m_screenManager->getCurrentScreenId() == ScreenId::Player);
@@ -1122,7 +1173,7 @@
          bool isSurround = (m_screenManager->getCurrentScreenId() == ScreenId::SurroundTest);
  
          static bool s_was_player = false;
-@@ -1734,7 +2342,7 @@
+@@ -1734,7 +2393,7 @@
           * page or a bundle refresh landing between two button presses would
           * not be drawn until the next press.
           */
@@ -1131,7 +1182,7 @@
                         evo_rmlui_needs_frame() ||
                         evo_rmlui_provider_needs_frame() || (jb_repaint > 0);
          if (jb_repaint > 0) jb_repaint--;
-@@ -1961,7 +2569,14 @@
+@@ -1961,7 +2620,14 @@
                      evo_bt("frame %d: screenManager render begin", frame);
                      evo_boot_log_flush();
                  }
@@ -2109,6 +2160,14 @@
  int    evo_pb_is_eof(void);           /* was: video_decode_done              */
  int    evo_pb_decode_fatal(void);     /* sustained decoder failure — abort   */
  void   evo_pb_reset_decode_fatal(void); /* clear fatal flag + streak (re-open) */
+@@ -54,6 +55,7 @@
+ /* Audio delay / lip-sync compensation (#170). Positive = sound heard later. */
+ void evo_av_set_audio_delay_ms(int delay_ms);
+ int  evo_av_get_audio_delay_ms(void);
++double evo_av_audio_pts_offset_sec(void);
+ 
+ /* ---- the video thread (spawned / joined by start/stop_video_playback,
+  *      mirroring how main.c drives evo_demux's thread) ---- */
 --- a/projects/evoplayer/media/src/evo_audio_out.c
 +++ b/projects/evoplayer/media/src/evo_audio_out.c
 @@ -75,6 +75,40 @@
@@ -2210,12 +2269,15 @@
              }
              /*
               * The 45 ms lead assumes a frame is shorter than that (24 fps and up).
-@@ -278,10 +304,10 @@
+@@ -277,11 +303,12 @@
+                     lead_max = (1.0 / fps) + EVO_AV_AUDIO_LEAD_MAX_SEC;
              }
              if (video_rel >= EVO_AV_SYNC_SETTLE_SEC &&
-                 audio_clock_seconds + (double)evo_av_get_audio_delay_ms() / 1000.0 > video_rel + lead_max &&
+-                audio_clock_seconds + (double)evo_av_get_audio_delay_ms() / 1000.0 > video_rel + lead_max &&
 -                video_stuck_iters < 125) {
 -                video_stuck_iters++;
++                audio_clock_seconds + evo_av_audio_pts_offset_sec() +
++                (double)evo_av_get_audio_delay_ms() / 1000.0 > video_rel + lead_max &&
 +                (*video_stuck_iters) < 125) {
 +                (*video_stuck_iters)++;
                  usleep(2000);
@@ -2224,7 +2286,7 @@
              }
              if (evo_pt_is_active()) {
                  static uint8_t pt_grain_buf[16384];
-@@ -316,10 +342,22 @@
+@@ -316,10 +343,22 @@
              }
          } else {
              /* Reset throttle tracker while paused or inactive so resume starts clean */
@@ -2249,7 +2311,7 @@
      }
      return NULL;
  }
-@@ -415,7 +453,7 @@
+@@ -415,7 +454,7 @@
           * iteration, which also stopped the compiler vectorising it. Copy in
           * runs instead and check the flag once per run.
           */
@@ -2258,7 +2320,7 @@
              int run = converted - index;
              const int space = AUDIO_BLOCK_SAMPLES - audio_accum_pos;
              if (run > space)
-@@ -431,14 +469,14 @@
+@@ -431,14 +470,14 @@
  
              if (audio_accum_pos >= AUDIO_BLOCK_SAMPLES) {
                  while (
@@ -2275,7 +2337,7 @@
                      break;
                  }
  
-@@ -458,11 +496,7 @@
+@@ -458,11 +497,7 @@
   * with room to spare and matches the capacity the reference PoC uses. */
  static int16_t g_adec_pcm[32 * 1024];
  
@@ -2288,7 +2350,7 @@
          /*
           * pb_prebuffer_hold parks audio alongside video at open. It has to be
           * both or neither: audio is the master clock, so letting it run while
-@@ -472,13 +506,14 @@
+@@ -472,13 +507,14 @@
          if (player_paused || pb_prebuffer_hold || pb_scrub_hold || screen != 2) {
              /* Parked - see the note on the video decode thread. */
              usleep(5000);
@@ -2307,17 +2369,22 @@
          AVPacket *pkt = packet_queue_pop(&audio_packet_queue);
          if (pkt && audio_seek_discard_until >= 0.0) {
              /*
-@@ -491,7 +526,8 @@
+@@ -491,9 +527,11 @@
               * first kept packet primes it exactly as a fresh open would.
               * A packet with no PTS clears the gate rather than being dropped.
               */
 -            double pkt_seconds = -1.0;
-+            const int has_pts = pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0;
+-            if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0)
+-                pkt_seconds = (double)pkt->pts *
++            const int64_t pkt_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
++            const int has_pts = pkt_ts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0;
 +            double pkt_seconds = 0.0;
-             if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0)
-                 pkt_seconds = (double)pkt->pts *
++            if (has_pts)
++                pkt_seconds = (double)pkt_ts *
                      av_q2d(play_fmt->streams[audio_stream_index]->time_base);
-@@ -513,12 +549,12 @@
+ 
+             /*
+@@ -513,12 +551,12 @@
                  s_dropped = 0;
              }
  
@@ -2332,7 +2399,7 @@
                  }
                  s_dropped = 0;
                  s_last_discard_target = -1.0;
-@@ -527,7 +563,7 @@
+@@ -527,7 +565,7 @@
                  if (s_dropped < 2000) {
                      s_dropped++;
                      av_packet_free(&pkt);
@@ -2341,7 +2408,7 @@
                  }
                  s_dropped = 0;
                  s_last_discard_target = -1.0;
-@@ -545,14 +581,15 @@
+@@ -545,16 +583,18 @@
                      : 1000
              );
  
@@ -2355,11 +2422,16 @@
 +            while (audio_decode_thread_running && !atomic_load(&s_audio_seek_hold) && evo_pt_queued_grains() > 64) {
                  usleep(2000);
              }
+-            if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
+-                audio_pts_seconds = (double)pkt->pts *
 +            if (atomic_load(&s_audio_seek_hold)) { av_packet_free(&pkt); return; }
-             if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
-                 audio_pts_seconds = (double)pkt->pts *
++            const int64_t pt_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
++            if (pt_ts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
++                audio_pts_seconds = (double)pt_ts *
                      av_q2d(play_fmt->streams[audio_stream_index]->time_base);
-@@ -565,7 +602,7 @@
+                 if (first_audio_pts_seconds < 0.0) {
+                     first_audio_pts_seconds = audio_pts_seconds;
+@@ -565,7 +605,7 @@
              int ch = (audio_ctx && audio_ctx->ch_layout.nb_channels > 0) ? audio_ctx->ch_layout.nb_channels : 2;
              evo_pt_push_packet(pkt->data, (size_t)pkt->size, sr, ch);
              av_packet_free(&pkt);
@@ -2368,16 +2440,34 @@
          }
  
          /*
-@@ -613,7 +650,7 @@
+@@ -597,8 +637,9 @@
+                     if (af->nb_samples > 0 &&
+                         av_frame_get_buffer(af, 0) == 0) {
+                         memcpy(af->data[0], g_adec_pcm, (size_t)produced);
+-                        if (pkt->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
+-                            audio_pts_seconds = pkt->pts *
++                        const int64_t adec_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
++                        if (adec_ts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
++                            audio_pts_seconds = (double)adec_ts *
+                                 av_q2d(play_fmt->streams[audio_stream_index]->time_base);
+                             if (first_audio_pts_seconds < 0.0) {
+                                 first_audio_pts_seconds = audio_pts_seconds;
+@@ -613,9 +654,11 @@
          }
  
          if (!handled_natively && avcodec_send_packet(audio_ctx, pkt) == 0) {
 -            while (audio_decode_thread_running && avcodec_receive_frame(audio_ctx, af) == 0) {
+-                if (af->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
+-                    audio_pts_seconds = af->pts * av_q2d(play_fmt->streams[audio_stream_index]->time_base);
 +            while (audio_decode_thread_running && !atomic_load(&s_audio_seek_hold) && avcodec_receive_frame(audio_ctx, af) == 0) {
-                 if (af->pts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
-                     audio_pts_seconds = af->pts * av_q2d(play_fmt->streams[audio_stream_index]->time_base);
++                int64_t af_ts = (af->pts != AV_NOPTS_VALUE) ? af->pts : af->best_effort_timestamp;
++                if (af_ts == AV_NOPTS_VALUE) af_ts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
++                if (af_ts != AV_NOPTS_VALUE && play_fmt && audio_stream_index >= 0) {
++                    audio_pts_seconds = (double)af_ts * av_q2d(play_fmt->streams[audio_stream_index]->time_base);
                      if (first_audio_pts_seconds < 0.0) {
-@@ -628,6 +665,17 @@
+                         first_audio_pts_seconds = audio_pts_seconds;
+                         anchor_resume_base();
+@@ -628,6 +671,17 @@
          }
  
          av_packet_free(&pkt);
@@ -2429,7 +2519,7 @@
 +     * prospero_seek_pending to the demux thread so UI and demux cannot race or
 +     * disagree on target_pts_us (which otherwise re-arms seek_discarding past
 +     * EOF and re-pauses the presentation clock after the seek completes). */
-+    if (g_pp_pb.active) {
++    if (g_pp_pb.active && video_stream_index >= 0) {
 +        pp_playback_notify_seek_begin(
 +            &g_pp_pb,
 +            (int64_t)(target_seconds * 1000000.0)
@@ -2447,7 +2537,7 @@
 -        &g_pp_pb,
 -        (int64_t)(target_seconds * 1000000.0)
 -    );
-+    if (g_pp_pb.active) {
++    if (g_pp_pb.active && video_stream_index >= 0) {
 +        pp_playback_notify_seek_begin(
 +            &g_pp_pb,
 +            (int64_t)(target_seconds * 1000000.0)
@@ -2473,7 +2563,21 @@
      /*
       * Clear EOF immediately. This wakes the video and audio decoder
       * loops while the seek and queue reset are being completed.
-@@ -393,10 +426,7 @@
+@@ -353,6 +386,13 @@
+         if (!(play_fmt->iformat->flags & AVFMT_NOTIMESTAMPS))
+             avformat_flush(play_fmt);
+ 
++        if (g_pp_pb.active && video_stream_index >= 0) {
++            pp_playback_rearm_seek_discard(
++                &g_pp_pb,
++                (int64_t)(target_seconds * 1000000.0)
++            );
++        }
++
+         evo_vdec_flush(g_vdec);   /* video codec + scratch frame/packet (A6) */
+         if (g_adec) {
+             evo_adec_flush(g_adec);
+@@ -393,10 +433,7 @@
           * target is dropped on the audio side too. Both clocks then restart
           * from the target and the picture resumes without waiting for audio.
           */
@@ -2485,7 +2589,7 @@
  
          audio_samples_played = 0;
          audio_samples_decoded = 0;
-@@ -438,6 +468,7 @@
+@@ -438,6 +475,7 @@
      }
  
      prospero_seek_in_progress = 0;
@@ -2493,7 +2597,7 @@
      video_decode_hold = 0;
  
      pp_playback_notify_seek_end(
-@@ -772,6 +803,11 @@
+@@ -772,6 +810,11 @@
      if (!pb_rebuffer_enabled || !play_fmt || !play_fmt->pb ||
          video_stream_index < 0 || demux_last_vdts == AV_NOPTS_VALUE)
          return 1;
@@ -2505,7 +2609,7 @@
      if (read_result == AVERROR_EOF && media_duration_sec > 0.0) {
          const AVStream *st = play_fmt->streams[video_stream_index];
          const double at = demux_last_vdts * av_q2d(st->time_base) -
-@@ -790,7 +826,7 @@
+@@ -790,7 +833,7 @@
      /* Through the parallel reader the player has already said so
       * (PlayerScreen watches the reader); one toast per outage, not two. */
      if (demux_recover_tries == 1 && !pio_open())
@@ -2514,7 +2618,7 @@
      const AVStream *st = play_fmt->streams[video_stream_index];
      char err[64];
      av_strerror(read_result, err, sizeof err);
-@@ -825,7 +861,7 @@
+@@ -825,7 +868,7 @@
          demux_catching_up &= ~1;
          demux_recovering = 0;
          if (!pio_open())
@@ -2523,7 +2627,7 @@
          return 0;
      }
      if (pkt->stream_index == audio_stream_index && (demux_catching_up & 2)) {
-@@ -868,7 +904,43 @@
+@@ -868,7 +911,43 @@
       * mid-playback rebuffer re-arms the hold and needs a fresh one. */
      long long prebuffer_deadline_ms = now_ms() + (long long)pb_prebuffer_max_ms;
  
@@ -2567,7 +2671,7 @@
          /*
           * Process seek requests before checking the paused state.
           */
-@@ -883,11 +955,28 @@
+@@ -883,11 +962,28 @@
           * demux_wait_for_room() bounds it, and it no longer exits on a pause -
           * that dropped the packet in hand, and a lost reference frame smears
           * the picture until the next keyframe. */
@@ -2596,7 +2700,7 @@
  
          if (read_result < 0) {
              if (!demux_read_is_final(read_result)) {
-@@ -898,7 +987,7 @@
+@@ -898,7 +994,7 @@
                  demux_gave_up_told = 1;
                  demux_recovering = 0;
                  evo_boot_log("demux: gave up after %d tries - stream stopped", demux_recover_tries);
@@ -2605,7 +2709,7 @@
              }
              /*
               * Keep the demux thread alive so seeking backward from EOF
-@@ -934,11 +1023,13 @@
+@@ -934,11 +1030,13 @@
               * Do not drop non-keyframes in demux — that freezes for a full GOP
               * (often every 1–2s). Cap queue by waiting only.
               */
@@ -2619,7 +2723,7 @@
  
              /* A seek arrived while waiting: this packet is from before it, and
               * the seek clears the queues anyway. Drop it; the loop top seeks. */
-@@ -957,10 +1048,12 @@
+@@ -957,10 +1055,12 @@
              pkt->stream_index ==
              audio_stream_index
          ) {
@@ -2652,7 +2756,34 @@
  }
  
  #ifdef EVO_APP_MODULE
-@@ -487,6 +491,7 @@
+@@ -224,6 +228,16 @@
+     return s_audio_delay_ms;
+ }
+ 
++double evo_av_audio_pts_offset_sec(void)
++{
++    if (first_audio_pts_seconds >= 0.0 && first_video_pts_seconds >= 0.0) {
++        double diff = first_audio_pts_seconds - first_video_pts_seconds;
++        if (diff > -30.0 && diff < 30.0)
++            return diff;
++    }
++    return 0.0;
++}
++
+ int64_t evo_audio_master_media_us(void *user)
+ {
+     (void)user;
+@@ -231,7 +245,8 @@
+         return -1;
+     if (first_video_pts_seconds < 0.0)
+         return -1;
+-    int64_t us = (int64_t)(first_video_pts_seconds * 1000000.0) +
++    double base = first_video_pts_seconds + evo_av_audio_pts_offset_sec();
++    int64_t us = (int64_t)(base * 1000000.0) +
+                  (int64_t)(audio_clock_seconds * 1000000.0) +
+                  ((int64_t)s_audio_delay_ms * 1000);
+     return (us < 0) ? 0 : us;
+@@ -487,6 +502,7 @@
  
  int decode_next_video_frame(void)
  {
@@ -2660,7 +2791,7 @@
      if (!video_decode_ready || player_paused) return 0;
  
      /*
-@@ -510,6 +515,7 @@
+@@ -510,6 +526,7 @@
          if (g_pb_decode_fatal)
              return 0;
          if (recv_ret >= 1) {
@@ -2668,7 +2799,32 @@
              double video_rel = 0.0;
              double audio_rel = 0.0;
              double behind = 0.0;
-@@ -696,7 +702,6 @@
+@@ -555,13 +572,13 @@
+                 video_rel = video_clock_seconds - first_video_pts_seconds;
+             if (video_rel < 0.0)
+                 video_rel = 0.0;
+-            audio_rel = audio_clock_seconds;
++            audio_rel = audio_clock_seconds + evo_av_audio_pts_offset_sec();
+             /* #170: the audio delay moves the target, so video leads (or lags) audio on purpose. */
+             behind = audio_rel + (double)s_audio_delay_ms / 1000.0 - video_rel; /* >0 => video late; <0 => video early */
+ 
+             if (seek_discarding) {
+                 /* no pacing - the frame is about to be thrown away */
+-            } else if (audio_rel > 0.05 &&
++            } else if (audio_clock_seconds > 0.05 &&
+                        video_rel >= EVO_AV_SYNC_SETTLE_SEC) {
+                 /*
+                  * Outside the cold-start window (EVO_AV_SYNC_SETTLE_SEC - see
+@@ -585,7 +602,7 @@
+                     if (sleep_us < 500)
+                         sleep_us = 500;
+                     usleep(sleep_us);
+-                    audio_rel = audio_clock_seconds;
++                    audio_rel = audio_clock_seconds + evo_av_audio_pts_offset_sec();
+                     behind = audio_rel + (double)s_audio_delay_ms / 1000.0 - video_rel;
+                     wait_iters++;
+                     if (audio_rel <= audio_at_wait + 0.0005)
+@@ -696,7 +713,6 @@
               * so evo_vdec_receive() drains the tail, then stop. s_eof_drained
               * re-arms as soon as the stream is no longer at EOF (seek/replay).
               */
@@ -2676,7 +2832,7 @@
              if (!video_decode_done) {
                  s_eof_drained = 0;
                  usleep(100);
-@@ -706,6 +711,16 @@
+@@ -706,6 +722,16 @@
                  s_eof_drained = 1;
                  evo_vdec_send(g_vdec, NULL, 0, INT64_MIN);
                  continue;
@@ -2693,7 +2849,7 @@
              }
              return 0;
          }
-@@ -778,6 +793,12 @@
+@@ -778,6 +804,12 @@
  int evo_pb_is_active(void)          { return video_decode_ready; }
  int evo_pb_is_paused(void)          { return player_paused; }
  int evo_pb_is_eof(void)            { return video_decode_done; }
@@ -2765,7 +2921,16 @@
  #include "evo_langpref.h"
  #include <ctype.h>
  
-@@ -508,7 +512,7 @@
+@@ -224,6 +228,8 @@
+ ) {
+     return (
+         codec_id == AV_CODEC_ID_SUBRIP ||
++        codec_id == AV_CODEC_ID_SRT ||
++        codec_id == AV_CODEC_ID_TEXT ||
+         codec_id == AV_CODEC_ID_ASS ||
+         codec_id == AV_CODEC_ID_SSA ||
+         codec_id == AV_CODEC_ID_WEBVTT ||
+@@ -508,7 +514,7 @@
  /*
   * Point `slot` at embedded text stream `stream_index` of `format`: open the
   * decoder its codec needs and start following the stream. Returns 1, or 0 with
@@ -2774,7 +2939,7 @@
   */
  static int prospero_sub_slot_start(
      ProsperoSubSlot *slot,
-@@ -522,18 +526,7 @@
+@@ -522,31 +528,19 @@
      enum AVCodecID codec_id =
          stream->codecpar->codec_id;
  
@@ -2794,7 +2959,13 @@
  
      /*
       * Matroska SubRip packets already contain plain subtitle text.
-@@ -546,7 +539,6 @@
+      * Decode them directly when the PS5 FFmpeg build does not include
+      * a registered SubRip decoder.
+      */
+-    if (codec_id != AV_CODEC_ID_SUBRIP) {
++    if (codec_id != AV_CODEC_ID_SUBRIP && codec_id != AV_CODEC_ID_SRT && codec_id != AV_CODEC_ID_TEXT) {
+         const AVCodec *decoder =
+             avcodec_find_decoder(
                  codec_id
              );
  
@@ -2802,7 +2973,7 @@
          const char *failure = NULL;
  
          if (!decoder) {
-@@ -584,13 +576,6 @@
+@@ -584,13 +578,6 @@
                  );
              }
  
@@ -2816,7 +2987,7 @@
              toast(
                  "SUBTITLES",
                  failure
-@@ -599,12 +584,16 @@
+@@ -599,12 +586,16 @@
              return 0;
          }
  
@@ -2839,7 +3010,7 @@
  
      const char *codec_name =
          avcodec_get_name(
-@@ -1071,11 +1060,11 @@
+@@ -1071,11 +1062,11 @@
      }
  
      ProsperoBitmapCue *cue = &slot->bitmaps[at];
@@ -2855,7 +3026,7 @@
  
      for (unsigned int i = 0; i < subtitle->num_rects; i++) {
          const AVSubtitleRect *r = subtitle->rects[i];
-@@ -1088,33 +1077,65 @@
+@@ -1088,33 +1079,65 @@
              continue;
          }
  
@@ -2938,7 +3109,7 @@
          }
      }
  
-@@ -1126,6 +1147,8 @@
+@@ -1126,6 +1149,8 @@
      cue->h = h;
      cue->canvas_w = canvas_w > 0 ? canvas_w : 1920;
      cue->canvas_h = canvas_h > 0 ? canvas_h : 1080;
@@ -2947,7 +3118,19 @@
      cue->index = index;
      cue->serial = ++slot->bitmap_serial;
      slot->bitmap_count++;
-@@ -1424,8 +1447,8 @@
+@@ -1197,8 +1222,9 @@
+      * Direct Matroska SubRip path.
+      */
+     if (
+-        slot->codec_id ==
+-        AV_CODEC_ID_SUBRIP
++        slot->codec_id == AV_CODEC_ID_SUBRIP ||
++        slot->codec_id == AV_CODEC_ID_SRT ||
++        slot->codec_id == AV_CODEC_ID_TEXT
+     ) {
+         if (
+             !packet->data ||
+@@ -1424,8 +1450,8 @@
          &slot->ring_mutex
      );
  
@@ -2958,7 +3141,7 @@
  
      for (
          int offset = 0;
-@@ -1447,24 +1470,32 @@
+@@ -1447,24 +1473,32 @@
  
          if (
              position >= cue->start_seconds &&
@@ -3006,7 +3189,18 @@
          );
      }
  
-@@ -1651,272 +1682,238 @@
+@@ -1636,7 +1670,9 @@
+ 
+     while (
+         text[start] == ' ' ||
+-        text[start] == '\t'
++        text[start] == '\t' ||
++        text[start] == '\r' ||
++        text[start] == '\n'
+     ) {
+         start++;
+     }
+@@ -1651,272 +1687,308 @@
  }
  
  
@@ -3151,30 +3345,88 @@
 +    if (prospero_subtitle_ascii_ieq(p, "&nbsp;", 6)) { *consumed = 6; *out = ' ';  return 1; }
 +    if (prospero_subtitle_ascii_ieq(p, "&quot;", 6)) { *consumed = 6; *out = '"';  return 1; }
 +    if (prospero_subtitle_ascii_ieq(p, "&apos;", 6)) { *consumed = 6; *out = '\''; return 1; }
-+    if (strncmp(p, "&#39;", 5) == 0)                 { *consumed = 5; *out = '\''; return 1; }
-+    if (strncmp(p, "&#60;", 5) == 0)                 { *consumed = 5; *out = '<';  return 1; }
-+    if (strncmp(p, "&#62;", 5) == 0)                 { *consumed = 5; *out = '>';  return 1; }
-+    if (prospero_subtitle_ascii_ieq(p, "&#x3c;", 6)) { *consumed = 6; *out = '<';  return 1; }
-+    if (prospero_subtitle_ascii_ieq(p, "&#x3e;", 6)) { *consumed = 6; *out = '>';  return 1; }
++    if (p[1] == '#') {
++        size_t i = 2;
++        unsigned val = 0;
++        int digits = 0;
++        if (p[i] == 'x' || p[i] == 'X') {
++            i++;
++            while (p[i] && digits < 6) {
++                unsigned char c = (unsigned char)p[i];
++                unsigned d;
++                if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
++                else if (c >= 'a' && c <= 'f') d = (unsigned)(10 + c - 'a');
++                else if (c >= 'A' && c <= 'F') d = (unsigned)(10 + c - 'A');
++                else break;
++                val = (val << 4) | d;
++                digits++;
++                i++;
++            }
++        } else {
++            while (p[i] >= '0' && p[i] <= '9' && digits < 7) {
++                val = val * 10u + (unsigned)(p[i] - '0');
++                digits++;
++                i++;
++            }
++        }
++        if (digits > 0 && p[i] == ';') {
++            if (val == 160u) { *consumed = i + 1; *out = ' '; return 1; }
++            if (val >= 32u && val <= 126u) { *consumed = i + 1; *out = (char)val; return 1; }
++        }
++    }
++    return 0;
++}
++
++static int prospero_subtitle_is_known_tag_name(const char *s, size_t len) {
++    static const char *const kTags[] = {
++        "i", "b", "u", "s", "p", "c", "v", "br", "rt", "rb", "rp",
++        "font", "span", "ruby", "lang"
++    };
++    for (size_t i = 0; i < sizeof(kTags) / sizeof(kTags[0]); i++) {
++        size_t tlen = strlen(kTags[i]);
++        if (len == tlen && prospero_subtitle_ascii_ieq(s, kTags[i], tlen))
++            return 1;
++    }
 +    return 0;
 +}
 +
 +static int prospero_subtitle_is_angle_tag(const char *p, size_t *end_offset, int *is_br) {
 +    *is_br = 0;
 +    if (p[0] != '<') return 0;
-+    unsigned char c1 = (unsigned char)p[1];
++    size_t pos = 1;
++    int had_space = 0;
++    while (p[pos] == ' ' || p[pos] == '\t') { had_space = 1; pos++; }
++    int closing = 0;
++    if (p[pos] == '/') {
++        closing = 1;
++        pos++;
++        while (p[pos] == ' ' || p[pos] == '\t') { had_space = 1; pos++; }
++    }
++    unsigned char c1 = (unsigned char)p[pos];
 +    int kind = 0; /* 1 = HTML/VTT tag, 2 = VTT timestamp tag */
-+    if ((c1 >= 'A' && c1 <= 'Z') || (c1 >= 'a' && c1 <= 'z') || c1 == '!') {
++    if ((c1 >= 'A' && c1 <= 'Z') || (c1 >= 'a' && c1 <= 'z') || (!closing && !had_space && c1 == '!')) {
 +        kind = 1;
-+    } else if (c1 == '/') {
-+        unsigned char c2 = (unsigned char)p[2];
-+        if ((c2 >= 'A' && c2 <= 'Z') || (c2 >= 'a' && c2 <= 'z')) kind = 1;
-+    } else if (c1 >= '0' && c1 <= '9') {
++    } else if (!closing && !had_space && c1 >= '0' && c1 <= '9') {
 +        kind = 2;
 +    }
 +    if (!kind) return 0;
-+    for (size_t k = 1; p[k] && p[k] != '\n' && p[k] != '\r' && p[k] != '<'; k++) {
++    size_t name_start = pos;
++    size_t name_end = pos;
++    if (kind == 1) {
++        while ((p[name_end] >= 'A' && p[name_end] <= 'Z') ||
++               (p[name_end] >= 'a' && p[name_end] <= 'z')) {
++            name_end++;
++        }
++        if (had_space && !prospero_subtitle_is_known_tag_name(p + name_start, name_end - name_start))
++            return 0;
++    }
++    for (size_t k = pos; p[k] && p[k] != '\n' && p[k] != '\r' && p[k] != '<'; k++) {
 +        if (p[k] == '>') {
++            if (kind == 1 && had_space) {
++                for (size_t j = name_end; j < k; j++) {
++                    if (p[j] != ' ' && p[j] != '\t' && p[j] != '/') return 0;
++                }
++            }
 +            if (kind == 2) {
 +                int has_colon = 0;
 +                for (size_t j = 1; j < k; j++) {
@@ -3184,8 +3436,9 @@
 +                }
 +                if (!has_colon) return 0;
 +            }
-+            if (kind == 1 && k >= 3 && prospero_subtitle_ascii_ieq(p + 1, "br", 2)) {
-+                unsigned char next = (unsigned char)p[3];
++            if (kind == 1 && !closing && (name_end - name_start) == 2 &&
++                prospero_subtitle_ascii_ieq(p + name_start, "br", 2)) {
++                unsigned char next = (unsigned char)p[name_end];
 +                if (next == '>' || next == '/' || next == ' ' || next == '\t')
 +                    *is_br = 1;
 +            }
@@ -3210,21 +3463,32 @@
          return;
      }
  
-+    /* Decode HTML entities first so escaped tags (&lt;i&gt;...&lt;/i&gt;)
-+     * are stripped alongside raw tags instead of showing literally on screen. */
-+    char decoded[1536];
-+    size_t dlen = 0;
-+    for (size_t i = 0; input[i] && dlen + 1 < sizeof(decoded); i++) {
-+        size_t consumed = 0;
-+        char ch = 0;
-+        if (prospero_subtitle_decode_entity(input + i, &consumed, &ch)) {
-+            decoded[dlen++] = ch;
-+            i += consumed - 1;
-+            continue;
++    /* Decode HTML entities (up to 3 passes for double-encoded &amp;lt;i&amp;gt;)
++     * so escaped tags are stripped alongside raw tags instead of showing literally. */
++    char buf_a[1536];
++    char buf_b[1536];
++    const char *src = input;
++    char *decoded = buf_a;
++    for (int pass = 0; pass < 3; pass++) {
++        char *dst = (pass % 2 == 0) ? buf_a : buf_b;
++        size_t dlen = 0;
++        int changed = 0;
++        for (size_t i = 0; src[i] && dlen + 1 < sizeof(buf_a); i++) {
++            size_t consumed = 0;
++            char ch = 0;
++            if (prospero_subtitle_decode_entity(src + i, &consumed, &ch)) {
++                dst[dlen++] = ch;
++                i += consumed - 1;
++                changed = 1;
++                continue;
++            }
++            dst[dlen++] = src[i];
 +        }
-+        decoded[dlen++] = input[i];
++        dst[dlen] = 0;
++        decoded = dst;
++        src = dst;
++        if (!changed) break;
 +    }
-+    decoded[dlen] = 0;
 +
      size_t write_index = 0;
 -    int inside_angle_tag = 0;
@@ -3460,7 +3724,20 @@
      }
  
      output[write_index] = 0;
-@@ -2355,33 +2352,53 @@
+@@ -2104,6 +2176,12 @@
+ 
+     while (t->text[t->pos] && n + 1 < size) {
+         char c = t->text[t->pos++];
++
++        if (c == '\r') {
++            if (t->text[t->pos] == '\n') t->pos++;
++            line[n++] = '\n';
++            break;
++        }
+ 
+         line[n++] = c;
+ 
+@@ -2355,33 +2433,53 @@
  prospero_subtitle_active_cue(
      double position
  ) {
@@ -3539,7 +3816,7 @@
  }
  
  /* PROSPERO_SRT_MODULE_END */
-@@ -2929,9 +2946,10 @@
+@@ -2929,9 +3027,10 @@
  
  /*
   * Make `track` the primary: -1 for the external SRT, or an embedded stream
@@ -3553,7 +3830,7 @@
   * index, which left the old track's decoder and cues behind - harmless for two
   * SubRip tracks, wrong the moment a file mixes ASS and SubRip.) The same
   * source cannot be both tracks, so a secondary that held it is dropped.
-@@ -2948,6 +2966,7 @@
+@@ -2948,6 +3047,7 @@
  
          prospero_subtitle_use_external = 1;
          prospero_subtitle_enabled = 1;
@@ -3561,7 +3838,7 @@
  
          return 1;
      }
-@@ -2971,23 +2990,30 @@
+@@ -2971,23 +3071,30 @@
          return 0;
      }
  
@@ -3603,7 +3880,7 @@
  }
  
  /* PROSPERO_SECONDARY_SUBTITLE_END */
-@@ -3111,3 +3137,21 @@
+@@ -3111,3 +3218,21 @@
  }
  
  /* PROSPERO_SUBTITLE_AUTOSYNC_END */
@@ -3625,6 +3902,16 @@
 +    if (out->external && evo_osubs_active() >= 0)
 +        evo_osubs_remembered(out->path, sizeof out->path, out->label, sizeof out->label);
 +}
+--- a/projects/evoplayer/pp/include/pp_playback.h
++++ b/projects/evoplayer/pp/include/pp_playback.h
+@@ -171,6 +171,7 @@
+ void pp_playback_set_clock_source(pp_playback *pb, pp_clock_source_fn fn, void *user);
+ 
+ void pp_playback_notify_seek_begin(pp_playback *pb, int64_t target_pts_us);
++void pp_playback_rearm_seek_discard(pp_playback *pb, int64_t target_pts_us);
+ void pp_playback_notify_seek_end(pp_playback *pb, int success,
+                                  uint64_t discarded, uint64_t elapsed_ms);
+ 
 --- a/projects/evoplayer/pp/src/evo_theme.c
 +++ b/projects/evoplayer/pp/src/evo_theme.c
 @@ -28,7 +28,7 @@
@@ -3636,6 +3923,36 @@
  #ifndef EVO_THEME_DIR
  #ifdef EVO_APP_MODULE
  #define EVO_THEME_DIR evo_data_path("themes")
+--- a/projects/evoplayer/pp/src/pp_playback.c
++++ b/projects/evoplayer/pp/src/pp_playback.c
+@@ -577,6 +577,27 @@
+         pthread_mutex_unlock(mtx(pb));
+ }
+ 
++/* Re-arm the discard gate, keep a safe owned hold frame before decoder flush,
++ * and clear stale pre-seek display PTS after both workers are parked so an
++ * in-flight pre-seek frame on a backward seek cannot have cleared seek_discarding. */
++void pp_playback_rearm_seek_discard(pp_playback *pb, int64_t target_pts_us)
++{
++    if (!pb)
++        return;
++    if (pb->lock)
++        pthread_mutex_lock(mtx(pb));
++    if (!pb->hold_valid)
++        pb->hold_valid = hold_snapshot(pb);
++    pb->display_pts_us = -1;
++    pb->next_pts_us = -1;
++    pb->prev_pts_us = -1;
++    pb->seek_target_us = target_pts_us;
++    pb->seek_discarding = 1;
++    if (pb->lock)
++        pthread_mutex_unlock(mtx(pb));
++    pp_clock_pause(&pb->clock);
++}
++
+ void pp_playback_notify_seek_end(pp_playback *pb, int success,
+                                  uint64_t discarded, uint64_t elapsed_ms)
+ {
 --- a/projects/evoplayer/sce_sys/param.json
 +++ b/projects/evoplayer/sce_sys/param.json
 @@ -7,10 +7,10 @@
@@ -4018,7 +4335,7 @@
      { "2: beside the rail, parts=0x7 control=0",    2, 108,  0, 1812, 1080, 0x7, 0x0 },
      { "3: inset card, parts=0 control=0x1",         2, 148, 40, 1732, 1000, 0x0, 0x1 },
      { "4: inset card, parts=0xFF control=0xFF",     2, 148, 40, 1732, 1000, 0xFF, 0xFF },
-@@ -180,7 +187,12 @@
+@@ -180,7 +187,13 @@
  static int  s_hold_frames = 25 * 60;
  
  static char s_url[1024];
@@ -4028,11 +4345,12 @@
 +static char s_hook_profile[16];
 +static uint32_t s_controller_options, s_controller_menu, s_controller_navigation, s_controller_keyboard;
 +static int s_controller_direction, s_controller_shortcut;
-+int nuvio_remote_menu_seen(void);      /* "" = media server, "nuvio" */
++int nuvio_remote_menu_seen(void);
++int nuvio_remote_glyphs(void);      /* "" = media server, "nuvio" */
  static char s_open_url[2048];        /* what the dialog opens first */
  static char s_reopen_url[2048];      /* where it reopens after playback */
  
-@@ -195,12 +207,35 @@
+@@ -195,12 +208,35 @@
  static int  s_play_pending = 0;
  static char s_play_url[2048];
  static char s_play_title[256];
@@ -4068,7 +4386,7 @@
  
  /* ---- shared with the server threads (s_mx) ---- */
  
-@@ -220,6 +255,9 @@
+@@ -220,6 +256,9 @@
  static pthread_mutex_t s_mx = PTHREAD_MUTEX_INITIALIZER;
  static int  s_listen_fd  = -1;
  static volatile int s_srv_stop = 0;
@@ -4078,7 +4396,7 @@
  static int  s_handoff_ready = 0;
  static int  s_close_req = 0;         /* the page's "Back to EVO" button */
  static int  s_hook_seen = 0;         /* the page fetched /evo/hook.js: it loaded */
-@@ -227,6 +265,7 @@
+@@ -227,6 +266,7 @@
  static char s_h_url[2048];
  static char s_h_title[256];
  static char s_h_return[2048];
@@ -4086,7 +4404,7 @@
  
  /*
   * The page's localStorage, kept by EVO. The PS5's browser dialog starts every
-@@ -415,17 +454,37 @@
+@@ -415,17 +455,37 @@
   * save whenever it changes: every 5 s, synchronously before a handoff or Back
   * to EVO, and by beacon when the page goes away. Values over 512 KB are
   * caches, not settings, and are left out. */
@@ -4135,7 +4453,7 @@
  "setInterval(function(){saveNow(0);},5000);"
  "window.addEventListener('pagehide',function(){saveNow(2);});"
  "document.addEventListener('visibilitychange',function(){if(document.hidden)saveNow(2);});"
-@@ -435,6 +494,7 @@
+@@ -435,6 +495,7 @@
   * a page running in the console's browser. Capped per page. */
  "var logN=0;function evoLog(m){if(logN++>300)return;try{var x=new XMLHttpRequest();"
  " x.open('GET','/evo/log?m='+encodeURIComponent(String(m).substring(0,200)),true);x.send(null);}catch(e){}}"
@@ -4143,7 +4461,7 @@
  "window.addEventListener('error',function(e){evoLog('js error: '+e.message+' @'+String(e.filename||'').split('/').pop()+':'+e.lineno);});"
  "window.addEventListener('unhandledrejection',function(e){var r=e.reason;evoLog('rejection: '+(r&&(r.message||r)));});"
  "document.addEventListener('keydown',function(e){evoLog('key '+e.key+' code='+e.keyCode);},true);"
-@@ -444,27 +504,22 @@
+@@ -444,27 +505,22 @@
  "function playerShown(){var p=document.getElementById('player');return !!(p&&p.style.display==='block');}"
  "function okEl(el){if(!NUVIO)return 1;return !!(el&&(el.id==='videoPlayer'||(el.closest&&el.closest('#player'))));}"
  "if(NUVIO){HTMLMediaElement.prototype.canPlayType=function(){return 'probably';};}"
@@ -4184,7 +4502,7 @@
  /* Where to come back to: the last page that is not the site's own player.
   * By the time the hook fires, the site has already routed to its player
   * (Emby: #!/videoosd/...), and reopening THAT leaves an empty player with no
-@@ -481,7 +536,7 @@
+@@ -481,7 +537,7 @@
  "function note(){if(!isPlayerUrl(location.href))good=location.href;}"
  "window.addEventListener('hashchange',note);window.addEventListener('popstate',note);"
  "['pushState','replaceState'].forEach(function(k){var o=history[k];"
@@ -4193,7 +4511,7 @@
  "function isStream(u){var l=String(u||'').toLowerCase();"
  " if(l.indexOf('blob:')==0||l.indexOf('data:')==0)return 0;"
  " if(NUVIO)return l.indexOf('http')==0||l.indexOf('/')==0;"
-@@ -493,14 +548,23 @@
+@@ -493,14 +549,23 @@
  " if(i<0)i=l.indexOf('/audio/');if(i<0)return '';var p=String(u).substring(i+1).split('/');return p[1]||'';}"
  "function handoff(u){evoLog('handoff '+String(u).substring(0,150));if(sent)return 1;sent=1;setTimeout(function(){sent=0;},30000);"
  " var abs=new URL(u,location.href).href,id=itemId(abs),done=0;"
@@ -4224,7 +4542,7 @@
  " setTimeout(function(){go(document.title);},1500);"
  " try{var ac=window.ApiClient;if(ac&&id){ac.getItem(ac.getCurrentUserId(),id).then(function(it){"
  "  var n=(it&&it.Name)||'';if(it&&it.SeriesName)n=it.SeriesName+' - '+n;go(n);},"
-@@ -537,11 +601,11 @@
+@@ -537,11 +602,11 @@
   * panicked the console. Re-added on a timer in case the site rebuilds the
   * page body. */
  "function addClose(){if(!document.body||document.getElementById('__evoClose'))return;"
@@ -4239,7 +4557,7 @@
  "setInterval(addClose,2000);"
  "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',addClose);else addClose();"
  "})();";
-@@ -785,17 +849,1892 @@
+@@ -785,17 +850,1893 @@
          snprintf(out, cap, "%s", in);
  }
  
@@ -6109,12 +6427,13 @@
          pthread_mutex_unlock(&s_mx);
          respond(fd, "200 OK", "application/javascript", k_hook_js, sizeof k_hook_js - 1);
 +    } else if (!strcmp(path, "/evo/controller")) {
-+        char body[192];
++        char body[224];
 +        pthread_mutex_lock(&s_mx);
-+        int n = snprintf(body, sizeof body, "{\"options\":%u,\"menu\":%u,\"navigation\":%u,\"direction\":%d,\"keyboard\":%u,\"shortcut\":%d,\"remoteMenu\":%u}",
++        int n = snprintf(body, sizeof body, "{\"options\":%u,\"menu\":%u,\"navigation\":%u,\"direction\":%d,\"keyboard\":%u,\"shortcut\":%d,\"remote\":%u,\"remoteMenu\":%u}",
 +                         (unsigned)s_controller_options, (unsigned)s_controller_menu,
 +                         (unsigned)s_controller_navigation, s_controller_direction,
 +                         (unsigned)s_controller_keyboard, s_controller_shortcut,
++                         (unsigned)nuvio_remote_glyphs(),
 +                         (unsigned)nuvio_remote_menu_seen());
 +        pthread_mutex_unlock(&s_mx);
 +        respond(fd, "200 OK", "application/json", body, (size_t)n);
@@ -6132,7 +6451,7 @@
          pthread_mutex_unlock(&s_mx);
          respond(fd, "204 No Content", "text/plain", "", 0);
      } else if (!strncmp(path, "/evo/log", 8)) {
-@@ -810,6 +2749,12 @@
+@@ -810,6 +2751,12 @@
          query_param(path, "url", raw, sizeof raw);
          query_param(path, "title", title, sizeof title);
          query_param(path, "return", ret, sizeof ret);
@@ -6145,7 +6464,7 @@
          to_upstream(raw, url, sizeof url);
          tlog("handoff: title='%s'", title);
          tlog("handoff: url=%.200s", url);
-@@ -818,6 +2763,14 @@
+@@ -818,6 +2765,14 @@
          snprintf(s_h_url, sizeof s_h_url, "%s", url);
          snprintf(s_h_title, sizeof s_h_title, "%s", title);
          snprintf(s_h_return, sizeof s_h_return, "%s", ret);
@@ -6160,7 +6479,7 @@
          s_handoff_ready = url[0] != 0;
          pthread_mutex_unlock(&s_mx);
          static const char body[] =
-@@ -829,20 +2782,87 @@
+@@ -829,20 +2784,87 @@
      }
  }
  
@@ -6254,7 +6573,7 @@
  
      if (!strcmp(method, "POST")) {
          char cl[32];
-@@ -858,52 +2878,51 @@
+@@ -858,52 +2880,51 @@
          memcpy(b, req + hl, have);
          while (have < (size_t)n) {
              ssize_t r = recv(fd, b + have, (size_t)n - have, 0);
@@ -6335,7 +6654,7 @@
      }
      free(b);
  }
-@@ -1209,13 +3228,31 @@
+@@ -1209,13 +3230,31 @@
      if (req && read_head(fd, req, cap, &got, &hl) == 0) {
          char method[16] = "", path[4096] = "";
          sscanf(req, "%15s %4095s", method, path);
@@ -6369,7 +6688,7 @@
              proxy_request(fd, req, got, hl, method, path);
      }
      free(req);
-@@ -1223,16 +3260,45 @@
+@@ -1223,16 +3262,45 @@
      return NULL;
  }
  
@@ -6417,7 +6736,7 @@
              break;
          }
          pthread_t t;
-@@ -1249,9 +3315,22 @@
+@@ -1249,9 +3317,22 @@
  
  static void server_start(void)
  {
@@ -6441,7 +6760,7 @@
      int one = 1;
      setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
      struct sockaddr_in a;
-@@ -1259,41 +3338,74 @@
+@@ -1259,41 +3340,74 @@
      a.sin_family = AF_INET;
      a.sin_port = htons((uint16_t)s_port);
      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -6537,7 +6856,7 @@
      LOG("server: stopped");
  }
  
-@@ -1304,10 +3416,11 @@
+@@ -1304,10 +3418,11 @@
      int uid = pick_user();
      if (ensure_initialized() != 0) {
          LOG("NO-GO at Initialize");
@@ -6550,7 +6869,7 @@
      evo_mkdir(evo_data_path("webui"));
      char leaf[200];
      snprintf(leaf, sizeof leaf, "webui/%s_%d.json", s_up.enabled ? s_up.host : "local",
-@@ -1315,9 +3428,32 @@
+@@ -1315,9 +3430,32 @@
      pthread_mutex_lock(&s_store_mx);
      snprintf(s_store_path, sizeof s_store_path, "%s", evo_data_path(leaf));
      pthread_mutex_unlock(&s_store_mx);
@@ -6583,7 +6902,7 @@
      s_entry_failed = 0;
      s_handoff_ready = 0;
      pthread_mutex_unlock(&s_mx);
-@@ -1342,10 +3478,16 @@
+@@ -1342,10 +3480,16 @@
          s_param.header_y     = L->y;
          LOG("layout %s", L->name);
      }
@@ -6600,7 +6919,7 @@
          if (s_cycle && s_layout + 1 < LAYOUT_COUNT) {
              s_layout++;
              s_state = P_WAIT;
-@@ -1356,6 +3498,8 @@
+@@ -1356,6 +3500,8 @@
          s_state = P_OFF;
          return;
      }
@@ -6609,7 +6928,7 @@
      s_state = P_RUN;
      s_frames = 0;
      s_last_status = -1;
-@@ -1452,6 +3596,8 @@
+@@ -1452,6 +3598,8 @@
  {
      snprintf(s_error, sizeof s_error, "%s", msg);
      s_error_pending = 1;
@@ -6618,7 +6937,7 @@
  }
  
  int evo_webui_take_error(char *buf, size_t cap)
-@@ -1474,6 +3620,11 @@
+@@ -1474,6 +3622,11 @@
      snprintf(s_hook_profile, sizeof s_hook_profile, "%s", hook_profile ? hook_profile : "");
      if (s_preload_rc < 0) {
          LOG("open refused: the dialog module never loaded (0x%08x)", (unsigned)s_preload_rc);
@@ -6630,7 +6949,7 @@
          return -2;
      }
      memset(&s_up, 0, sizeof s_up);
-@@ -1505,7 +3656,9 @@
+@@ -1505,7 +3658,9 @@
          s_hook_profile[0] ? s_hook_profile : "media-server");
      s_error_pending = 0;
      s_check_rc = 0;
@@ -6641,7 +6960,7 @@
          s_check_rc = 1;                  /* nothing to reach: the page is in the app */
      } else {
          pthread_t t;
-@@ -1521,17 +3674,50 @@
+@@ -1521,17 +3676,50 @@
      return 0;
  }
  
@@ -6695,7 +7014,7 @@
      if (s_state != P_PLAYING) return;
      LOG("playback %s - reopening %s", played ? "ended" : "failed to start", s_reopen_url);
      s_state = P_WAIT;
-@@ -1558,6 +3744,20 @@
+@@ -1558,6 +3746,20 @@
      if (s_state == P_OFF) return;
  
      tlog_drain();
@@ -6716,7 +7035,7 @@
  
      switch (s_state) {
      case P_OFF:
-@@ -1601,6 +3801,12 @@
+@@ -1601,6 +3803,12 @@
              s_handoff_ready = 0;
              snprintf(s_play_url, sizeof s_play_url, "%s", s_h_url);
              snprintf(s_play_title, sizeof s_play_title, "%s", s_h_title);
@@ -6729,7 +7048,7 @@
              if (s_h_return[0])
                  snprintf(s_reopen_url, sizeof s_reopen_url, "%s", s_h_return);
          }
-@@ -1654,3 +3860,64 @@
+@@ -1654,3 +3862,64 @@
  #else
  typedef int evo_webui_not_built; /* keep the TU non-empty */
  #endif /* EVO_APP_MODULE */
@@ -6786,7 +7105,7 @@
 +        ++s_controller_navigation;
 +        s_controller_direction = direction;
 +    }
-+    if (shortcut >= 1 && shortcut <= 6) {
++    if (shortcut >= 1 && shortcut <= 8) {
 +        ++s_controller_keyboard;
 +        s_controller_shortcut = shortcut;
 +    }
@@ -7227,7 +7546,68 @@
  
  std::string fit(const ui::FontRef &font, const std::string &text, float size, float width)
  {
-@@ -180,6 +195,16 @@
+@@ -49,6 +64,60 @@
+     else
+         std::snprintf(b, sizeof b, "%ld:%02ld", s / 60, s % 60);
+     return b;
++}
++
++/* Wrap subtitle lines to match playback.rcss (1560 px) so long single-line
++ * cues wrap onto multiple centered lines instead of clipping off screen. */
++std::vector<std::string> wrap_caption_lines(
++    const ui::FontRef &font, const std::vector<std::string> &in, float sz, float max_w)
++{
++    std::vector<std::string> out;
++    auto push_broken = [&](const std::string &word) {
++        std::string cur;
++        for (std::size_t i = 0; i < word.size();) {
++            const unsigned char c = static_cast<unsigned char>(word[i]);
++            std::size_t n = 1;
++            if ((c & 0xe0) == 0xc0) n = 2;
++            else if ((c & 0xf0) == 0xe0) n = 3;
++            else if ((c & 0xf8) == 0xf0) n = 4;
++            if (i + n > word.size()) n = word.size() - i;
++            std::string next = cur + word.substr(i, n);
++            if (!cur.empty() && font.measure(next, sz) > max_w) {
++                out.push_back(cur);
++                cur = word.substr(i, n);
++            } else {
++                cur = std::move(next);
++            }
++            i += n;
++        }
++        if (!cur.empty()) out.push_back(cur);
++    };
++    for (const std::string &raw : in) {
++        if (raw.empty() || font.measure(raw, sz) <= max_w) {
++            if (!raw.empty()) out.push_back(raw);
++            continue;
++        }
++        std::string line;
++        std::size_t pos = raw.find_first_not_of(" \t");
++        while (pos != std::string::npos) {
++            const std::size_t end = raw.find_first_of(" \t", pos);
++            const std::string word = raw.substr(pos, end == std::string::npos ? end : end - pos);
++            const std::string cand = line.empty() ? word : line + " " + word;
++            if (!line.empty() && font.measure(cand, sz) > max_w) {
++                out.push_back(line);
++                line.clear();
++                if (font.measure(word, sz) > max_w) push_broken(word);
++                else line = word;
++            } else if (line.empty() && font.measure(word, sz) > max_w) {
++                push_broken(word);
++            } else {
++                line = cand;
++            }
++            pos = end == std::string::npos ? end : raw.find_first_not_of(" \t", end);
++        }
++        if (!line.empty()) out.push_back(line);
++    }
++    return out;
+ }
+ 
+ std::vector<std::string> split_lines(const char *text)
+@@ -180,6 +249,16 @@
      if (skip_on_)
          skip_label_ = p.skip_label;
      raw_.skip_label = nullptr;
@@ -7244,7 +7624,7 @@
      sub_lines_ = split_lines(p.subtitle_text);
      sub2_lines_ = split_lines(p.subtitle_text2);
      raw_.title = raw_.metadata = nullptr; /* never read the copied pointers */
-@@ -264,158 +289,212 @@
+@@ -264,158 +343,212 @@
      for (const std::string &l : sub2_lines_)
          if (!font_covers(*font.font, l))
              return false;
@@ -7547,7 +7927,7 @@
      {
          const float s = 0.85f + 0.15f * paused_.value;
          list.push_transform(s, 960, 520, 0, 0);
-@@ -460,7 +539,7 @@
+@@ -460,7 +593,7 @@
      const float size = caption_size(raw_.subtitle_face);
      const float line_h = size * 1.25f;
      /* Lifted above the timeline while the chrome is up. */
@@ -7556,7 +7936,7 @@
  
      const ui::FontRef &font = caption_font(fonts, raw_.subtitle_style);
      const bool heavy = raw_.subtitle_style == 3;
-@@ -494,8 +573,8 @@
+@@ -494,22 +627,30 @@
              Rect r{static_cast<float>(raw_.subtitle_image_x) * sx, static_cast<float>(raw_.subtitle_image_y) * sy,
                     static_cast<float>(raw_.subtitle_image_w) * sx, static_cast<float>(raw_.subtitle_image_h) * sy};
              /* Lifted clear of the timeline while the chrome is up. */
@@ -7567,7 +7947,34 @@
              list.image(tex, r, ::hui::gfx::kFullUv, kWhite);
              top = r.y;
          }
-@@ -518,7 +597,7 @@
+     }
+     if (!sub_lines_.empty())
+-        top = block(sub_lines_, bottom, size, kWhite);
++    {
++        const auto wrapped = wrap_caption_lines(font, sub_lines_, size, 1560.0f);
++        if (!wrapped.empty())
++            top = block(wrapped, bottom, size, kWhite);
++    }
+     if (!sub2_lines_.empty())
+     {
+         const Color ink = kSub2[std::clamp(raw_.subtitle2_color, 0, 2)];
+         const float sz2 = size * 0.85f;
+-        if (raw_.subtitle2_position == 1)
+-            block(sub2_lines_, 120.0f + static_cast<float>(sub2_lines_.size()) * sz2 * 1.25f, sz2, ink);
+-        else
+-            block(sub2_lines_, top - 12.0f, sz2, ink);
++        const auto wrapped2 = wrap_caption_lines(font, sub2_lines_, sz2, 1560.0f);
++        if (!wrapped2.empty())
++        {
++            if (raw_.subtitle2_position == 1)
++                block(wrapped2, 120.0f + static_cast<float>(wrapped2.size()) * sz2 * 1.25f, sz2, ink);
++            else
++                block(wrapped2, top - 12.0f, sz2, ink);
++        }
+     }
+     (void)line_h;
+ }
+@@ -518,7 +659,7 @@
   * own opacity so it shows with the controls hidden too. */
  void OsdScreen::draw_skip(DrawList &list, const Context &ctx) const
  {
@@ -7576,7 +7983,7 @@
          return;
      const ui::Fonts &fonts = ctx.fonts;
      ui::Hint hint{ui::Button::triangle, skip_label_.c_str()};
-@@ -544,7 +623,7 @@
+@@ -544,7 +685,7 @@
  void OsdScreen::draw_music(DrawList &list, const Context &ctx) const
  {
      const ui::Fonts &fonts = ctx.fonts;
@@ -7585,7 +7992,7 @@
      draw_backdrop(list, ctx);
      const Rect card{960 - 520, 300, 1040, 380};
      list.shadow({card.x, card.y + 30, card.w, card.h}, page::kRadiusCard, 60, kBlack.with_alpha(0.6f));
-@@ -578,7 +657,7 @@
+@@ -578,7 +719,7 @@
      const Rect panel{kMargin, 200, 760, 560};
      list.rounded_rect(panel, page::kRadiusCard, kBlack.with_alpha(0.72f));
      list.bordered_rect(panel, page::kRadiusCard, kClear, 1.0f, kWhite.with_alpha(0.12f));
@@ -7594,7 +8001,7 @@
               Align::left, 3.0f);
      float y = panel.y + 84;
      for (const std::string &l : hud_lines_)
-@@ -642,6 +721,8 @@
+@@ -642,6 +783,8 @@
      {
          draw_centre(list, ctx);
          draw_captions(list, ctx, chrome);
@@ -7603,7 +8010,7 @@
          draw_skip(list, ctx);
      }
      if (hud_on_)
-@@ -652,7 +733,7 @@
+@@ -652,7 +795,7 @@
          std::snprintf(fps, sizeof fps, "%d FPS", raw_.fps);
          const Rect chip{1920 - 180, 40, 140, 40};
          list.rounded_rect(chip, 20, kBlack.with_alpha(0.6f));
@@ -7612,7 +8019,7 @@
      }
  }
  
-@@ -664,7 +745,85 @@
+@@ -664,7 +807,85 @@
      out->text = title_;
      out->index = out->total = 1;
      out->rect = {0, 0, 1920, 1080};

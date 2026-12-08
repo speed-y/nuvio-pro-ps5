@@ -58,8 +58,10 @@ const REMOTE_FOR = {
   Dpad: 'arrows',
   L1: 'ch-down',
   R1: 'ch-up',
+  'L1/R1': 'ch-pair',
   L2: 'green',
   R2: 'red',
+  'L2/R2': 'green-red',
   TouchPad: 'menu',
   L3: 'info',
   R3: 'blue'
@@ -130,6 +132,20 @@ export function remoteGlyphSvg(name) {
   }
   if (name === 'ch-up') return word('CH+', 16);
   if (name === 'ch-down') return word('CH-', 16);
+  if (name === 'ch-pair') {
+    return '<svg viewBox="0 0 120 64">' +
+      '<rect x="3" y="3" width="54" height="58" rx="14" fill="' + PAPER + '" stroke="' + EDGE + '" stroke-width="4"/>' +
+      '<text x="30" y="34" text-anchor="middle" dominant-baseline="middle" font-family="sans-serif" font-size="16" font-weight="800" fill="' + LIGHT + '">CH-</text>' +
+      '<rect x="63" y="3" width="54" height="58" rx="14" fill="' + PAPER + '" stroke="' + EDGE + '" stroke-width="4"/>' +
+      '<text x="90" y="34" text-anchor="middle" dominant-baseline="middle" font-family="sans-serif" font-size="16" font-weight="800" fill="' + LIGHT + '">CH+</text>' +
+      '</svg>';
+  }
+  if (name === 'green-red') {
+    return '<svg viewBox="0 0 120 64">' +
+      '<rect x="3" y="3" width="54" height="58" rx="14" fill="#2f9e4f" stroke="' + EDGE + '" stroke-width="4"/>' +
+      '<rect x="63" y="3" width="54" height="58" rx="14" fill="#d64545" stroke="' + EDGE + '" stroke-width="4"/>' +
+      '</svg>';
+  }
   if (/^[0-9]$/.test(name)) return word(name, 26);
   return word('OK', 20);
 }

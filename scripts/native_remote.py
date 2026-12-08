@@ -46,8 +46,8 @@ REMOTE_KEYS = (
     (17, 'unknown-17', 'unknown', 'none', False, 0),
     (18, 'menu', 'sourced', 'options', False, 0),
     (19, 'unknown-19', 'unknown', 'none', False, 0),
-    (20, 'previous', 'sourced', 'l1', True, 0),
-    (21, 'next', 'sourced', 'r1', True, 0),
+    (20, 'previous', 'sourced', 'l1', False, 0),
+    (21, 'next', 'sourced', 'r1', False, 0),
     (22, 'play', 'sourced', 'play', True, 0),
     (23, 'rewind', 'sourced', 'left', True, 0),
     (24, 'fast-forward', 'sourced', 'right', True, 0),
@@ -59,13 +59,13 @@ REMOTE_KEYS = (
     (30, 'subtitle', 'sourced', 'down', True, 0),
     (31, 'audio', 'sourced', 'r2', True, 0),
     (32, 'camera', 'sourced', 'none', False, 0),
-    (33, 'display', 'sourced', 'wake', True, 0),
+    (33, 'display', 'sourced', 'square', False, 0),
     (34, 'unknown-34', 'unknown', 'none', False, 0),
     (35, 'unknown-35', 'unknown', 'none', False, 0),
-    (36, 'blue', 'sourced', 'r1', True, 0),
-    (37, 'red', 'sourced', 'r2', True, 0),
-    (38, 'green', 'sourced', 'down', True, 0),
-    (39, 'yellow', 'sourced', 'triangle', True, 0),
+    (36, 'blue', 'sourced', 'chapters', True, 0),
+    (37, 'red', 'sourced', 'r2', False, 0),
+    (38, 'green', 'sourced', 'l2', False, 0),
+    (39, 'yellow', 'sourced', 'triangle', False, 0),
     (40, 'period', 'sourced', 'none', False, 0),
     (41, 'channel-up', 'sourced', 'r1', False, 0),
     (42, 'channel-down', 'sourced', 'l1', False, 0),
@@ -125,7 +125,7 @@ REMAP_NAMES = (
     ('next', 'r1', 0),
     ('previous', 'l1', 0),
     ('chapters', 'chapters', 0),
-    ('info', 'wake', 0),
+    ('info', 'square', 0),
     ('play', 'play', 0),
     ('pause', 'pause', 0),
     ('rewind', 'left', 0),
@@ -162,7 +162,8 @@ def _table_cpp():
 def _remap_cpp():
     lines = []
     for name, action, arg in REMAP_NAMES:
-        player = 0 if action in ('none', 'cross', 'circle', 'options') else 1
+        player = 0 if action in ('none', 'cross', 'circle', 'options',
+                                 'l1', 'r1', 'l2', 'r2', 'triangle', 'square') else 1
         lines.append('    {"%s", %d, %d, %d},' % (name, ACTIONS[action], arg, player))
     return '\n'.join(lines)
 
@@ -267,6 +268,10 @@ class NuvioTvRemote {
     bool openChapters = false;
     bool hadPress = false;
     bool sawMenu = false;
+    bool wasBrowser = false;
+    bool holdingBrowserOk = false;
+    bool browserHoldOk = false;
+    uint64_t browserOkDownAt = 0;
     uint32_t trackedButtons = 0;
     uint8_t trackedCode = 0;
     uint32_t suppressButtons = 0;
@@ -446,6 +451,11 @@ public:
     uint32_t buttons() const { return previous; }
     bool pressed() const { return hadPress; }
     bool menuSeen() const { return sawMenu; }
+    bool consumeBrowserHoldOk() {
+        const bool v = browserHoldOk;
+        browserHoldOk = false;
+        return v;
+    }
 
     void shutdown() {
         detach();
@@ -456,6 +466,9 @@ public:
         if (menuOpen || learn) toast_dismiss();
         menuOpen = false;
         holdingMenu = false;
+        holdingBrowserOk = false;
+        browserHoldOk = false;
+        wasBrowser = false;
         openChapters = false;
         suppressButtons = 0;
         suppressCode = 0;
@@ -498,9 +511,17 @@ public:
 
     uint32_t poll(bool browserOwnsInput, bool player, uint64_t now, bool modal = false) {
         hadPress = false;
-        if (browserOwnsInput) {
-            shutdown();
-            return 0;
+        if (browserOwnsInput != wasBrowser) {
+            wasBrowser = browserOwnsInput;
+            if (menuOpen) {
+                menuOpen = false;
+                toast_dismiss();
+            }
+            holdingMenu = false;
+            holdingBrowserOk = false;
+            browserHoldOk = false;
+            waitNeutral = true;
+            previous = 0;
         }
         refreshLearn(now);
         if (handle <= 0) {
@@ -534,13 +555,14 @@ public:
         if (code == 18 || code == 27 || (state.buttons & Options)) sawMenu = true;
         if (code != 0 && code != 13 && code != 15 && code != 18 && code != 43)
             bindCode = code;
-        showLearn(code, state.buttons);
+        if (!browserOwnsInput) showLearn(code, state.buttons);
         if (waitNeutral) {
             if (!basic && !code) waitNeutral = false;
             trackedButtons = 0;
             trackedCode = 0;
             suppressButtons = 0;
             suppressCode = 0;
+            holdingBrowserOk = false;
             return previous = 0;
         }
         if (suppressButtons) {
@@ -557,6 +579,40 @@ public:
         hadPress = ((basic & ~trackedButtons) != 0) || codeEdge;
         trackedButtons = basic;
         trackedCode = activeCode;
+        uint8_t act = 0, arg = 0, playerOnly = 1;
+        if (activeCode < 46) {
+            act = kKeys[activeCode].act;
+            arg = kKeys[activeCode].arg;
+            playerOnly = kKeys[activeCode].player;
+        }
+        if (saved[activeCode].used) {
+            act = saved[activeCode].act;
+            arg = saved[activeCode].arg;
+            playerOnly = saved[activeCode].player;
+        }
+        if (browserOwnsInput) {
+            // Browser retains D-pad, OK and Back; forward only non-browser
+            // shortcuts (CH+/CH-, Menu, Info, color keys) and detect Hold OK.
+            const bool okHeld = activeCode == 13 || ((basic & Cross) != 0);
+            if (okHeld) {
+                if (!holdingBrowserOk) { holdingBrowserOk = true; browserOkDownAt = now; }
+                else if (now - browserOkDownAt >= 700) {
+                    browserHoldOk = true;
+                    holdingBrowserOk = false;
+                    suppressButtons |= (basic & Cross);
+                    if (activeCode == 13) suppressCode = 13;
+                }
+            } else {
+                holdingBrowserOk = false;
+            }
+            const uint32_t bridgeMask = Options | Triangle | Square | L1 | R1 | L2 | R2 | L3 | TouchPad;
+            uint32_t out = basic & bridgeMask;
+            if (!playerOnly && act != ActPlay && act != ActPause && act != ActSeek &&
+                act != ActChapters && act != ActMenu) {
+                out |= maskFor(act) & bridgeMask;
+            }
+            return previous = out;
+        }
         if (menuOpen && (!player || modal)) {
             menuOpen = false;
             toast_dismiss();
@@ -574,17 +630,6 @@ public:
             }
         } else if (!menuKey) {
             holdingMenu = false;
-        }
-        uint8_t act = 0, arg = 0, playerOnly = 1;
-        if (activeCode < 46) {
-            act = kKeys[activeCode].act;
-            arg = kKeys[activeCode].arg;
-            playerOnly = kKeys[activeCode].player;
-        }
-        if (saved[activeCode].used) {
-            act = saved[activeCode].act;
-            arg = saved[activeCode].arg;
-            playerOnly = saved[activeCode].player;
         }
         if (player && !modal && act == ActMenu && codeEdge) openMenu();
         if (menuOpen) return menuFrame(activeCode, basic);
@@ -611,18 +656,22 @@ const NuvioTvRemote::Name NuvioTvRemote::kNames[] = {
 };
 const int NuvioTvRemote::kNameCount = sizeof(NuvioTvRemote::kNames) / sizeof(NuvioTvRemote::kNames[0]);
 static NuvioTvRemote s_nuvioRemote;
+static std::atomic<int> s_nuvioRemoteGlyphs{0};
 extern "C" int nuvio_remote_menu_seen(void) { return s_nuvioRemote.menuSeen() ? 1 : 0; }
+extern "C" int nuvio_remote_glyphs(void) { return s_nuvioRemoteGlyphs.load(std::memory_order_relaxed); }
 
 '''
 
 INPUT_GATE = '''        // Read the remote independently, even without a DualSense handle.
         const uint32_t previousRemote = s_nuvioRemote.buttons();
+        const bool webuiActive = evo_webui_active();
         const bool playerScreen = !evo_keyboard_is_open() && m_screenManager &&
             m_screenManager->getCurrentScreenId() == ScreenId::Player;
         const bool stillWatching = playerScreen &&
             static_cast<PlayerScreen*>(m_screenManager->getCurrentScreen())->isStillWatching();
-        const uint32_t remoteButtons = s_nuvioRemote.poll(evo_webui_active(),
+        const uint32_t remoteButtons = s_nuvioRemote.poll(webuiActive,
             playerScreen, static_cast<uint64_t>(now_ms()), stillWatching);
+        const bool remoteBrowserHoldOk = webuiActive && s_nuvioRemote.consumeBrowserHoldOk();
         s_nuvioRemote.applyPlayer(playerScreen && !stillWatching);
         const bool controllerRead = m_padHandle >= 0 && scePadReadState(m_padHandle, &padData) == 0;
         static uint32_t lastController = 0;
@@ -637,6 +686,7 @@ INPUT_GATE = '''        // Read the remote independently, even without a DualSen
             if (remoteEdge) { remoteGlyphs = true; glyphBlock = glyphNow + 200; }
             else if (controllerEdge) { remoteGlyphs = false; glyphBlock = glyphNow + 200; }
         }
+        s_nuvioRemoteGlyphs.store(remoteGlyphs ? 1 : 0, std::memory_order_relaxed);
         hui::ui::set_remote_glyphs(remoteGlyphs);
         hui::ui::set_remote_menu_seen(s_nuvioRemote.menuSeen());
         if (!controllerRead) {
@@ -649,7 +699,7 @@ INPUT_GATE = '''        // Read the remote independently, even without a DualSen
         // Merge before EVO computes edges/repeats, not by a second dispatch.
         // Same-button overlap stays held until BOTH devices release it.
         padData.buttons |= remoteButtons;
-        if (controllerRead || remoteButtons || previousRemote) {'''
+        if (controllerRead || remoteButtons || previousRemote || remoteBrowserHoldOk) {'''
 
 
 def adapt_application(source):
@@ -664,6 +714,20 @@ def adapt_application(source):
     replace('#ifndef EVO_PLAYER_VERSION',
             RECEIVER + '#ifndef EVO_PLAYER_VERSION')
     replace('        if (m_padHandle >= 0 && scePadReadState(m_padHandle, &padData) == 0) {', INPUT_GATE)
+    if 'evo_webui_controller(' in source:
+        replace('''                evo_webui_controller(pressed & PadButtons::Options,
+                                     pressed & PadButtons::Triangle, direction,
+                                     pressed & PadButtons::Square ? 7 :
+                                     (pressed & PadButtons::R2 ? 2 : (pressed & PadButtons::L3 ? 1 :
+                                     (pressed & PadButtons::L1 ? 3 : (pressed & PadButtons::R1 ? 4 :
+                                     (pressed & PadButtons::L2 ? 5 : (pressed & PadButtons::TouchPad ? 6 : 0)))))));''',
+                '''                evo_webui_controller(pressed & PadButtons::Options,
+                                     pressed & PadButtons::Triangle, direction,
+                                     remoteBrowserHoldOk ? 8 :
+                                     (pressed & PadButtons::Square ? 7 :
+                                     (pressed & PadButtons::R2 ? 2 : (pressed & PadButtons::L3 ? 1 :
+                                     (pressed & PadButtons::L1 ? 3 : (pressed & PadButtons::R1 ? 4 :
+                                     (pressed & PadButtons::L2 ? 5 : (pressed & PadButtons::TouchPad ? 6 : 0))))))));''')
     replace('    m_shutdownDone = true;\n', '    m_shutdownDone = true;\n    s_nuvioRemote.shutdown();\n')
     replace('                m_softClosed = true;\n',
             '                s_nuvioRemote.shutdown();\n                m_softClosed = true;\n')

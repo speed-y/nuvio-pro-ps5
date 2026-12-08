@@ -245,26 +245,35 @@ export function requestPs5SearchKeyboard(navigationContext = {}) {
       } finally { clearTimeout(timeout); }
     }, 400);
   };
-  const shortcut = event => {
-    if (event.detail === 'space') keys[40].onAction();
-    else if (event.detail === 'delete') keys[41].onAction();
-    else if (event.detail === 'shift') keys[43].onAction();
-    else if (event.detail === 'submit') keys[44].onAction();
-    else if (event.detail === 'left' || event.detail === 'right') {
-      cursor = Math.max(0, Math.min(Array.from(draft).length, cursor + (event.detail === 'left' ? -1 : 1)));
+  const lastShortcut = Object.create(null);
+  const runShortcut = (action, source) => {
+    const now = Date.now();
+    const prev = lastShortcut[action];
+    if (prev && prev.source !== source && now - prev.at < 180) return;
+    lastShortcut[action] = { source, at: now };
+    if (action === 'space') keys[40].onAction();
+    else if (action === 'delete') keys[41].onAction();
+    else if (action === 'shift') keys[43].onAction();
+    else if (action === 'submit') keys[44].onAction();
+    else if (action === 'left' || action === 'right') {
+      cursor = Math.max(0, Math.min(Array.from(draft).length, cursor + (action === 'left' ? -1 : 1)));
       draw();
     }
   };
+  const shortcut = event => runShortcut(event.detail, 'native');
   const typeKey = event => {
     if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
     // Firmware 12.70 ordered observation: L1 F5/116, R1 F6/117, L2 F7/118, R2 F8/119, L3 F9/120, R3 F10/121.
-    const browserShortcuts = {F1:'space', F2:'delete', F5:'left', F6:'right', F7:'shift', F8:'submit', F9:'shift'};
+    const browserShortcuts = {
+      F1:'space', F2:'delete', F5:'left', F6:'right', F7:'shift', F8:'submit', F9:'shift',
+      ColorF2Yellow:'space', Info:'delete', ChannelDown:'left', ChannelUp:'right', ColorF1Green:'shift', ColorF0Red:'submit'
+    };
     const codes = {112:'space', 113:'delete', 116:'left', 117:'right', 118:'shift', 119:'submit', 120:'shift'};
     const actionName = browserShortcuts[event.key] || codes[event.keyCode];
     if (actionName) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (!event.repeat) shortcut({detail:actionName});
+      if (!event.repeat) runShortcut(actionName, 'browser');
       return;
     }
     if (event.key === 'Backspace' || Array.from(event.key || '').length === 1) {
@@ -323,10 +332,13 @@ export function requestPs5SearchKeyboard(navigationContext = {}) {
   for (const [index, label] of [[40, 'Triangle'], [41, 'Square'], [43, 'L3'], [44, 'R2'], [45, 'Circle']]) {
     const icon = document.createElement('span');
     icon.className = 'ps5-key-shortcut';
+    icon.dataset.ps5Glyph = label;
+    if (label === 'L3') icon.dataset.ps5RemoteGlyph = 'L2';
     icon.setAttribute('aria-hidden', 'true');
-    if (label === 'L3') icon.classList.add('stick');
+    const remote = inputDevice() === 'remote';
+    if (label === 'L3' && !remote) icon.classList.add('stick');
     else if (label === 'R2') icon.classList.add('shoulder');
-    icon.innerHTML = ps5GlyphSvg(label);
+    icon.innerHTML = ps5GlyphSvg((remote && icon.dataset.ps5RemoteGlyph) || label);
     buttons[index].prepend(icon);
     buttons[index].setAttribute('aria-label', keys[index].label + ' (' + label + ')');
   }
@@ -445,12 +457,15 @@ export function refreshPs5HintBar() {
       }
       return;
     }
+    const rendered = inputDevice() === 'remote'
+      ? hints.filter(([g]) => g !== 'TouchPad')
+      : hints;
     const sig = inputDevice() + (remoteMenuSeen() ? ':menu' : '') + '|' +
-      hints.map(([g, l]) => g + ':' + l).join('|');
+      rendered.map(([g, l]) => g + ':' + l).join('|');
     if (sig === hintBarSignature && !hintBarNode.hidden) return;
     hintBarSignature = sig;
     hintBarNode.hidden = false;
-    hintBarNode.innerHTML = hints.map(([glyph, label]) => {
+    hintBarNode.innerHTML = rendered.map(([glyph, label]) => {
       const holdOk = inputDevice() === 'remote' && !remoteMenuSeen() && label === 'Menu' &&
         (glyph === 'Options' || glyph === 'TouchPad');
       const cls = glyph === 'TouchPad' || glyph.includes('/') ? 'ps5-control-glyph wide' :
@@ -474,6 +489,12 @@ export function initPs5HintBar() {
   installInputDevice();
   const redrawHints = () => {
     hintBarSignature = '';
+    const remote = inputDevice() === 'remote';
+    document.querySelectorAll('[data-ps5-glyph]').forEach(el => {
+      const name = (remote && el.dataset.ps5RemoteGlyph) || el.dataset.ps5Glyph;
+      el.innerHTML = ps5GlyphSvg(name);
+      if (el.dataset.ps5Glyph === 'L3') el.classList.toggle('stick', !remote);
+    });
     refreshPs5HintBar();
   };
   window.addEventListener('nuvio-input-device', redrawHints);

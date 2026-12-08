@@ -86,30 +86,88 @@ static int prospero_subtitle_decode_entity(const char *p, size_t *consumed, char
     if (prospero_subtitle_ascii_ieq(p, "&nbsp;", 6)) { *consumed = 6; *out = ' ';  return 1; }
     if (prospero_subtitle_ascii_ieq(p, "&quot;", 6)) { *consumed = 6; *out = '"';  return 1; }
     if (prospero_subtitle_ascii_ieq(p, "&apos;", 6)) { *consumed = 6; *out = '\''; return 1; }
-    if (strncmp(p, "&#39;", 5) == 0)                 { *consumed = 5; *out = '\''; return 1; }
-    if (strncmp(p, "&#60;", 5) == 0)                 { *consumed = 5; *out = '<';  return 1; }
-    if (strncmp(p, "&#62;", 5) == 0)                 { *consumed = 5; *out = '>';  return 1; }
-    if (prospero_subtitle_ascii_ieq(p, "&#x3c;", 6)) { *consumed = 6; *out = '<';  return 1; }
-    if (prospero_subtitle_ascii_ieq(p, "&#x3e;", 6)) { *consumed = 6; *out = '>';  return 1; }
+    if (p[1] == '#') {
+        size_t i = 2;
+        unsigned val = 0;
+        int digits = 0;
+        if (p[i] == 'x' || p[i] == 'X') {
+            i++;
+            while (p[i] && digits < 6) {
+                unsigned char c = (unsigned char)p[i];
+                unsigned d;
+                if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+                else if (c >= 'a' && c <= 'f') d = (unsigned)(10 + c - 'a');
+                else if (c >= 'A' && c <= 'F') d = (unsigned)(10 + c - 'A');
+                else break;
+                val = (val << 4) | d;
+                digits++;
+                i++;
+            }
+        } else {
+            while (p[i] >= '0' && p[i] <= '9' && digits < 7) {
+                val = val * 10u + (unsigned)(p[i] - '0');
+                digits++;
+                i++;
+            }
+        }
+        if (digits > 0 && p[i] == ';') {
+            if (val == 160u) { *consumed = i + 1; *out = ' '; return 1; }
+            if (val >= 32u && val <= 126u) { *consumed = i + 1; *out = (char)val; return 1; }
+        }
+    }
+    return 0;
+}
+
+static int prospero_subtitle_is_known_tag_name(const char *s, size_t len) {
+    static const char *const kTags[] = {
+        "i", "b", "u", "s", "p", "c", "v", "br", "rt", "rb", "rp",
+        "font", "span", "ruby", "lang"
+    };
+    for (size_t i = 0; i < sizeof(kTags) / sizeof(kTags[0]); i++) {
+        size_t tlen = strlen(kTags[i]);
+        if (len == tlen && prospero_subtitle_ascii_ieq(s, kTags[i], tlen))
+            return 1;
+    }
     return 0;
 }
 
 static int prospero_subtitle_is_angle_tag(const char *p, size_t *end_offset, int *is_br) {
     *is_br = 0;
     if (p[0] != '<') return 0;
-    unsigned char c1 = (unsigned char)p[1];
+    size_t pos = 1;
+    int had_space = 0;
+    while (p[pos] == ' ' || p[pos] == '\t') { had_space = 1; pos++; }
+    int closing = 0;
+    if (p[pos] == '/') {
+        closing = 1;
+        pos++;
+        while (p[pos] == ' ' || p[pos] == '\t') { had_space = 1; pos++; }
+    }
+    unsigned char c1 = (unsigned char)p[pos];
     int kind = 0; /* 1 = HTML/VTT tag, 2 = VTT timestamp tag */
-    if ((c1 >= 'A' && c1 <= 'Z') || (c1 >= 'a' && c1 <= 'z') || c1 == '!') {
+    if ((c1 >= 'A' && c1 <= 'Z') || (c1 >= 'a' && c1 <= 'z') || (!closing && !had_space && c1 == '!')) {
         kind = 1;
-    } else if (c1 == '/') {
-        unsigned char c2 = (unsigned char)p[2];
-        if ((c2 >= 'A' && c2 <= 'Z') || (c2 >= 'a' && c2 <= 'z')) kind = 1;
-    } else if (c1 >= '0' && c1 <= '9') {
+    } else if (!closing && !had_space && c1 >= '0' && c1 <= '9') {
         kind = 2;
     }
     if (!kind) return 0;
-    for (size_t k = 1; p[k] && p[k] != '\n' && p[k] != '\r' && p[k] != '<'; k++) {
+    size_t name_start = pos;
+    size_t name_end = pos;
+    if (kind == 1) {
+        while ((p[name_end] >= 'A' && p[name_end] <= 'Z') ||
+               (p[name_end] >= 'a' && p[name_end] <= 'z')) {
+            name_end++;
+        }
+        if (had_space && !prospero_subtitle_is_known_tag_name(p + name_start, name_end - name_start))
+            return 0;
+    }
+    for (size_t k = pos; p[k] && p[k] != '\n' && p[k] != '\r' && p[k] != '<'; k++) {
         if (p[k] == '>') {
+            if (kind == 1 && had_space) {
+                for (size_t j = name_end; j < k; j++) {
+                    if (p[j] != ' ' && p[j] != '\t' && p[j] != '/') return 0;
+                }
+            }
             if (kind == 2) {
                 int has_colon = 0;
                 for (size_t j = 1; j < k; j++) {
@@ -119,8 +177,9 @@ static int prospero_subtitle_is_angle_tag(const char *p, size_t *end_offset, int
                 }
                 if (!has_colon) return 0;
             }
-            if (kind == 1 && k >= 3 && prospero_subtitle_ascii_ieq(p + 1, "br", 2)) {
-                unsigned char next = (unsigned char)p[3];
+            if (kind == 1 && !closing && (name_end - name_start) == 2 &&
+                prospero_subtitle_ascii_ieq(p + name_start, "br", 2)) {
+                unsigned char next = (unsigned char)p[name_end];
                 if (next == '>' || next == '/' || next == ' ' || next == '\t')
                     *is_br = 1;
             }
@@ -140,21 +199,32 @@ static void prospero_subtitle_clean_line(
         return;
     }
 
-    /* Decode HTML entities first so escaped tags (&lt;i&gt;...&lt;/i&gt;)
-     * are stripped alongside raw tags instead of showing literally on screen. */
-    char decoded[1536];
-    size_t dlen = 0;
-    for (size_t i = 0; input[i] && dlen + 1 < sizeof(decoded); i++) {
-        size_t consumed = 0;
-        char ch = 0;
-        if (prospero_subtitle_decode_entity(input + i, &consumed, &ch)) {
-            decoded[dlen++] = ch;
-            i += consumed - 1;
-            continue;
+    /* Decode HTML entities (up to 3 passes for double-encoded &amp;lt;i&amp;gt;)
+     * so escaped tags are stripped alongside raw tags instead of showing literally. */
+    char buf_a[1536];
+    char buf_b[1536];
+    const char *src = input;
+    char *decoded = buf_a;
+    for (int pass = 0; pass < 3; pass++) {
+        char *dst = (pass % 2 == 0) ? buf_a : buf_b;
+        size_t dlen = 0;
+        int changed = 0;
+        for (size_t i = 0; src[i] && dlen + 1 < sizeof(buf_a); i++) {
+            size_t consumed = 0;
+            char ch = 0;
+            if (prospero_subtitle_decode_entity(src + i, &consumed, &ch)) {
+                dst[dlen++] = ch;
+                i += consumed - 1;
+                changed = 1;
+                continue;
+            }
+            dst[dlen++] = src[i];
         }
-        decoded[dlen++] = input[i];
+        dst[dlen] = 0;
+        decoded = dst;
+        src = dst;
+        if (!changed) break;
     }
-    decoded[dlen] = 0;
 
     size_t write_index = 0;
 
@@ -723,9 +793,147 @@ def patch_primary_selection(source):
     return before + start + selection + end + after
 
 
+OSD_WRAP_HELPER = r'''/* Wrap subtitle lines to match playback.rcss (1560 px) so long single-line
+ * cues wrap onto multiple centered lines instead of clipping off screen. */
+std::vector<std::string> wrap_caption_lines(
+    const ui::FontRef &font, const std::vector<std::string> &in, float sz, float max_w)
+{
+    std::vector<std::string> out;
+    auto push_broken = [&](const std::string &word) {
+        std::string cur;
+        for (std::size_t i = 0; i < word.size();) {
+            const unsigned char c = static_cast<unsigned char>(word[i]);
+            std::size_t n = 1;
+            if ((c & 0xe0) == 0xc0) n = 2;
+            else if ((c & 0xf0) == 0xe0) n = 3;
+            else if ((c & 0xf8) == 0xf0) n = 4;
+            if (i + n > word.size()) n = word.size() - i;
+            std::string next = cur + word.substr(i, n);
+            if (!cur.empty() && font.measure(next, sz) > max_w) {
+                out.push_back(cur);
+                cur = word.substr(i, n);
+            } else {
+                cur = std::move(next);
+            }
+            i += n;
+        }
+        if (!cur.empty()) out.push_back(cur);
+    };
+    for (const std::string &raw : in) {
+        if (raw.empty() || font.measure(raw, sz) <= max_w) {
+            if (!raw.empty()) out.push_back(raw);
+            continue;
+        }
+        std::string line;
+        std::size_t pos = raw.find_first_not_of(" \t");
+        while (pos != std::string::npos) {
+            const std::size_t end = raw.find_first_of(" \t", pos);
+            const std::string word = raw.substr(pos, end == std::string::npos ? end : end - pos);
+            const std::string cand = line.empty() ? word : line + " " + word;
+            if (!line.empty() && font.measure(cand, sz) > max_w) {
+                out.push_back(line);
+                line.clear();
+                if (font.measure(word, sz) > max_w) push_broken(word);
+                else line = word;
+            } else if (line.empty() && font.measure(word, sz) > max_w) {
+                push_broken(word);
+            } else {
+                line = cand;
+            }
+            pos = end == std::string::npos ? end : raw.find_first_not_of(" \t", end);
+        }
+        if (!line.empty()) out.push_back(line);
+    }
+    return out;
+}
+
+std::vector<std::string> split_lines(const char *text)'''
+
+
+def patch_osd_source(source):
+    """Word-wrap HUI captions to 1560 px so long single-line cues stay on screen."""
+    source = _replace(source, 'std::vector<std::string> split_lines(const char *text)', OSD_WRAP_HELPER)
+    return _replace(source, '''    if (!sub_lines_.empty())
+        top = block(sub_lines_, bottom, size, kWhite);
+    if (!sub2_lines_.empty())
+    {
+        const Color ink = kSub2[std::clamp(raw_.subtitle2_color, 0, 2)];
+        const float sz2 = size * 0.85f;
+        if (raw_.subtitle2_position == 1)
+            block(sub2_lines_, 120.0f + static_cast<float>(sub2_lines_.size()) * sz2 * 1.25f, sz2, ink);
+        else
+            block(sub2_lines_, top - 12.0f, sz2, ink);
+    }''', '''    if (!sub_lines_.empty())
+    {
+        const auto wrapped = wrap_caption_lines(font, sub_lines_, size, 1560.0f);
+        if (!wrapped.empty())
+            top = block(wrapped, bottom, size, kWhite);
+    }
+    if (!sub2_lines_.empty())
+    {
+        const Color ink = kSub2[std::clamp(raw_.subtitle2_color, 0, 2)];
+        const float sz2 = size * 0.85f;
+        const auto wrapped2 = wrap_caption_lines(font, sub2_lines_, sz2, 1560.0f);
+        if (!wrapped2.empty())
+        {
+            if (raw_.subtitle2_position == 1)
+                block(wrapped2, 120.0f + static_cast<float>(wrapped2.size()) * sz2 * 1.25f, sz2, ink);
+            else
+                block(wrapped2, top - 12.0f, sz2, ink);
+        }
+    }''')
+
+
 def patch_subtitle_source(source):
     """Fix primary selection, external timing, markup cleaning, PGS merge, and overlapping cues."""
     source = patch_primary_selection(source)
+    source = _replace(source, '''        codec_id == AV_CODEC_ID_SUBRIP ||
+        codec_id == AV_CODEC_ID_ASS ||''', '''        codec_id == AV_CODEC_ID_SUBRIP ||
+        codec_id == AV_CODEC_ID_SRT ||
+        codec_id == AV_CODEC_ID_TEXT ||
+        codec_id == AV_CODEC_ID_ASS ||''')
+    source = _replace(source, '    if (codec_id != AV_CODEC_ID_SUBRIP) {',
+                      '    if (codec_id != AV_CODEC_ID_SUBRIP && codec_id != AV_CODEC_ID_SRT && codec_id != AV_CODEC_ID_TEXT) {')
+    source = _replace(source, '''    if (
+        slot->codec_id ==
+        AV_CODEC_ID_SUBRIP
+    ) {''', '''    if (
+        slot->codec_id == AV_CODEC_ID_SUBRIP ||
+        slot->codec_id == AV_CODEC_ID_SRT ||
+        slot->codec_id == AV_CODEC_ID_TEXT
+    ) {''')
+    source = _replace(source, '''    while (
+        text[start] == ' ' ||
+        text[start] == '\\t'
+    ) {''', '''    while (
+        text[start] == ' ' ||
+        text[start] == '\\t' ||
+        text[start] == '\\r' ||
+        text[start] == '\\n'
+    ) {''')
+    source = _replace(source, '''    while (t->text[t->pos] && n + 1 < size) {
+        char c = t->text[t->pos++];
+
+        line[n++] = c;
+
+        if (c == '\\n') {
+            break;
+        }
+    }''', '''    while (t->text[t->pos] && n + 1 < size) {
+        char c = t->text[t->pos++];
+
+        if (c == '\\r') {
+            if (t->text[t->pos] == '\\n') t->pos++;
+            line[n++] = '\\n';
+            break;
+        }
+
+        line[n++] = c;
+
+        if (c == '\\n') {
+            break;
+        }
+    }''')
     source = _replace(source, BITMAP_MERGE_OLD, BITMAP_MERGE_NEW)
     source = _replace(source, EMBEDDED_TEXT_AT_OLD, EMBEDDED_TEXT_AT_NEW)
     source = _replace(source, EXTERNAL_ACTIVE_CUE_OLD, EXTERNAL_ACTIVE_CUE_NEW)
@@ -762,8 +970,11 @@ def patch_native(app):
     """Invoke after polish.apply; app is EVO's projects/evoplayer directory."""
     subtitle = app / 'media/src/evo_subtitle.c'
     controller = app / 'core/src/services/PlaybackController.cpp'
-    # Validate both transformations before writing either generated source.
+    osd = app / 'ui_kit/src/evo_hui_osd.cpp'
+    # Validate all transformations before writing any generated source.
     subtitle_text = patch_subtitle_source(subtitle.read_text())
     controller_text = patch_controller_source(controller.read_text())
+    osd_text = patch_osd_source(osd.read_text())
     subtitle.write_text(subtitle_text)
     controller.write_text(controller_text)
+    osd.write_text(osd_text)

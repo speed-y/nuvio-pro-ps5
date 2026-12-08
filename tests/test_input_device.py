@@ -22,6 +22,11 @@ if (remoteGlyphFor("Cross", false) !== "ok" || remoteGlyphFor("Circle", false) !
 if (remoteGlyphFor("Options", false) !== "hold-ok" || remoteGlyphFor("TouchPad", false) !== "hold-ok") throw new Error("hold");
 if (remoteGlyphFor("Options", true) !== "menu") throw new Error("menu");
 if (remoteGlyphFor("Triangle", false) !== "yellow" || remoteGlyphFor("R2", false) !== "red") throw new Error("colour");
+if (remoteGlyphFor("L1/R1", false) !== "ch-pair" || remoteGlyphFor("L2/R2", false) !== "green-red") throw new Error("pair");
+const chPair = remoteGlyphSvg("ch-pair");
+if (!chPair.includes(">CH-<") || !chPair.includes(">CH+<")) throw new Error("ch-pair");
+const grPair = remoteGlyphSvg("green-red");
+if (!grPair.includes("#2f9e4f") || !grPair.includes("#d64545")) throw new Error("green-red");
 const svg = remoteGlyphSvg("red");
 if (!svg.includes("#d64545") || !svg.includes("<svg")) throw new Error("svg");
 if (!remoteGlyphSvg("play").includes("<polygon")) throw new Error("play");

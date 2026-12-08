@@ -31,6 +31,7 @@ def function(source, signature):
 
 
 PREAMBLE = r'''
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstddef>
@@ -176,6 +177,7 @@ struct Fixture {
     PS5_PadData padData{};
     uint32_t lastButtons = 0, m_padButtons = 0;
     int m_padHandle = 1;
+    int browserHoldOks = 0;
     bool m_touchActive = false;
     float m_touchX = 0, m_touchY = 0;
     float m_leftStickX = 0, m_leftStickY = 0, m_rightStickX = 0, m_rightStickY = 0;
@@ -281,17 +283,49 @@ void acquisition() {
 void browser_ownership() {
     Fixture f; remoteState.buttons = Cross; f.frame(1000);
     assert(playback.toggles == 1);
-    const int reads = remoteReads;
+    // Entering browser keeps the remote open for glyph detection, Hold OK, and
+    // non-browser shortcuts while leaving D-pad/OK/Back with the browser.
     browser = true; f.frame(1100); f.frame(1500);
-    assert(closes == 1 && remoteReads == reads && opens == 1 && playback.toggles == 1);
-    // Ordinary controller is still read and remains browser-owned.
-    controllerState.buttons = Cross; f.frame(1700);
-    assert(playback.toggles == 1 && controllerReads == 4);
-    controllerState.buttons = 0; browser = false; f.frame(1900);
-    assert(opens == 2 && playback.toggles == 1); // Held across browser return is suppressed.
+    assert(closes == 0 && opens == 1 && playback.toggles == 1);
+    assert(s_nuvioRemote.buttons() == 0); // Held Cross from player is suppressed.
+    remoteState.buttons = 0; f.frame(1550);
+    // Remote D-pad in browser switches glyph mode without leaking to pad buttons.
+    controllerState.buttons = Cross; f.frame(1600);
+    assert(nuvio_remote_glyphs() == 0);
+    controllerState.buttons = 0; f.frame(1650);
+    remoteState.buttons = Up; f.frame(1900);
+    assert(nuvio_remote_glyphs() == 1 && s_nuvioRemote.buttons() == 0);
     remoteState.buttons = 0; f.frame(1910);
-    remoteState.buttons = Cross; f.frame(2100); assert(playback.toggles == 2);
-    s_nuvioRemote.shutdown(); s_nuvioRemote.shutdown(); assert(closes == 2);
+    // CH+/CH-, Yellow, Red, Green, Info and Menu reach the browser bridge.
+    remoteState.unknown[3] = 41; f.frame(1920);
+    assert(s_nuvioRemote.buttons() == R1);
+    remoteState.unknown[3] = 42; f.frame(1930);
+    assert(s_nuvioRemote.buttons() == L1);
+    remoteState.unknown[3] = 33; f.frame(1940);
+    assert(s_nuvioRemote.buttons() == Square);
+    remoteState.unknown[3] = 38; f.frame(1950);
+    assert(s_nuvioRemote.buttons() == L2);
+    remoteState.unknown[3] = 37; f.frame(1960);
+    assert(s_nuvioRemote.buttons() == R2);
+    remoteState.unknown[3] = 39; f.frame(1970);
+    assert(s_nuvioRemote.buttons() == Triangle);
+    remoteState.unknown[3] = 0; f.frame(1980);
+    // Holding OK for 700 ms in browser fires browserHoldOk once and suppresses Cross.
+    remoteState.unknown[3] = 13; f.frame(2000);
+    assert(f.browserHoldOks == 0);
+    f.frame(2699);
+    assert(f.browserHoldOks == 0);
+    f.frame(2700);
+    assert(f.browserHoldOks == 1);
+    // Consumed by INPUT_GATE on t=2700, so it does not re-fire while still held.
+    f.frame(2800);
+    assert(f.browserHoldOks == 1 && s_nuvioRemote.buttons() == 0);
+    // Returning to player with Cross still held must not toggle playback.
+    remoteState.unknown[3] = 0; remoteState.buttons = Cross; browser = false; f.frame(2900);
+    assert(opens == 1 && playback.toggles == 1);
+    remoteState.buttons = 0; f.frame(2910);
+    remoteState.buttons = Cross; f.frame(3100); assert(playback.toggles == 2);
+    s_nuvioRemote.shutdown(); s_nuvioRemote.shutdown(); assert(closes == 1);
 }
 
 void remote_codes() {
@@ -338,13 +372,19 @@ void remote_direct_actions() {
     assert(playback.seekToPos == 100); // 50 percent of 200 seconds.
     remoteState.unknown[3] = 37; f.frame(1500); // Red opens audio.
     assert(manager.navigated == ScreenId::AudioTrackPicker);
-    remoteState.unknown[3] = 38; f.frame(1550); // Green opens subtitles.
-    assert(manager.navigated == ScreenId::SubtitlePicker);
+    remoteState.unknown[3] = 38; f.frame(1550); // Green maps to L2 (subtitle earlier).
+    assert(manager.lastPressed & L2);
     remoteState.unknown[3] = 39; f.frame(1600); // Yellow is skip, which is Triangle.
     assert(manager.lastPressed & Triangle);
-    remoteState.unknown[3] = 36; f.frame(1650); // Blue is next, not a screenshot.
-    assert(playback.chapters == 1);
+    remoteState.unknown[3] = 33; f.frame(1620); // Display/Info maps to Square (Media Info).
+    assert(manager.navigated == ScreenId::MediaInfo);
+    metadata.chapters = 0;
+    remoteState.unknown[3] = 36; f.frame(1635); // Blue without chapters never presses R3 (screenshot).
+    assert((manager.lastPressed & R3) == 0 && manager.navigated == ScreenId::MediaInfo);
+    remoteState.unknown[3] = 0; f.frame(1640);
     metadata.chapters = 2;
+    remoteState.unknown[3] = 36; f.frame(1650); // Blue opens Chapter list when chapters exist.
+    assert(manager.navigated == ScreenId::ChapterPicker);
     remoteState.unknown[3] = 44; f.frame(1700); // Guide opens the chapter list.
     assert(manager.navigated == ScreenId::ChapterPicker);
     remoteState.unknown[3] = 32; f.frame(1750); // Camera stays unmapped.
@@ -519,9 +559,10 @@ class RemoteTableTests(unittest.TestCase):
         self.assertNotEqual(native_remote.key_by_code(26)[3], 'cross')
         self.assertEqual(native_remote.key_by_code(30)[3], 'down')
         self.assertEqual(native_remote.key_by_code(31)[3], 'r2')
-        self.assertEqual(native_remote.key_by_code(36)[3], 'r1')
+        self.assertEqual(native_remote.key_by_code(33)[3], 'square')
+        self.assertEqual(native_remote.key_by_code(36)[3], 'chapters')
         self.assertEqual(native_remote.key_by_code(37)[3], 'r2')
-        self.assertEqual(native_remote.key_by_code(38)[3], 'down')
+        self.assertEqual(native_remote.key_by_code(38)[3], 'l2')
         self.assertEqual(native_remote.key_by_code(39)[3], 'triangle')
         self.assertEqual(native_remote.key_by_code(41)[3], 'r1')
         self.assertEqual(native_remote.key_by_code(42)[3], 'l1')
@@ -571,7 +612,8 @@ class NativeRemoteTests(unittest.TestCase):
         source = (PREAMBLE + '\nnamespace evo {\n' + masks + '\n}\nextern "C" {\n' + abi + '\n}\n' +
                   MOCKS + native_remote.RECEIVER + '\nnamespace evo {\n' + handler + '\n}\n' + CASES +
                   '\nvoid Fixture::frame(uint64_t now) {\n'
-                  'if (useBaseline) { baselineFrame(now); return; }\nclockMs = now;\n' + block + '\n}\n' +
+                  'if (useBaseline) { baselineFrame(now); return; }\nclockMs = now;\n' + block +
+                  '\nif (remoteBrowserHoldOk) ++browserHoldOks;\n}\n' +
                   '\nvoid Fixture::baselineFrame(uint64_t now) { clockMs = now;\n' + baseline_block + '\n}\n' +
                   '''int main(int argc, char** argv) {
     assert(argc == 2);

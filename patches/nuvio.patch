@@ -4,7 +4,7 @@
  {
    "id": "space.nuvio.webos",
 -  "version": "1.5.6",
-+  "version": "0.2.0-alpha.9",
++  "version": "0.3.0-alpha.1",
    "vendor": "Nuvio Media",
    "type": "web",
    "main": "index.html",
@@ -1542,7 +1542,7 @@
 -                <div class="profile-pin-back-hint">${escapeHtml(PROFILE_PIN_TEXT.back)}</div>
 +                <div class="profile-pin-back-hint">${globalThis.__NUVIO_PS5__
 +                  ? `<div class="ps5-pin-controls">${[["Dpad", "Navigate"], ["Cross", "Select"], ["Square", "Backspace"], ["Circle", "Cancel"]]
-+                      .map(([glyph, label]) => `<span class="ps5-control-hint"><span class="ps5-control-glyph" aria-hidden="true">${ps5GlyphSvg(glyph)}</span><span>${label}</span></span>`)
++                      .map(([glyph, label]) => `<span class="ps5-control-hint"><span class="ps5-control-glyph" data-ps5-glyph="${glyph}" aria-hidden="true">${ps5GlyphSvg(glyph)}</span><span>${label}</span></span>`)
 +                      .join("")}</div>`
 +                  : escapeHtml(PROFILE_PIN_TEXT.back)}</div>
                </div>
@@ -1556,9 +1556,9 @@
        const key = String(event?.key || "");
 -      if (code === 8 || code === 46 || key === "Backspace" || key === "Delete") {
 +      if (code === 8 || code === 46 || key === "Backspace" || key === "Delete" ||
-+          (globalThis.__NUVIO_PS5__ && (code === 113 || key === "F2"))) {
++          (globalThis.__NUVIO_PS5__ && (code === 113 || key === "F2" || key === "Info"))) {
          event?.preventDefault?.();
-+        if (event?.repeat && (code === 113 || key === "F2")) {
++        if (event?.repeat && (code === 113 || key === "F2" || key === "Info")) {
 +          return true;
 +        }
          if (!this.isPinOperationInProgress && this.pinValue) {
@@ -3575,7 +3575,7 @@
    "private": true,
    "type": "module",
 -  "version": "1.5.6",
-+  "version": "0.2.0-alpha.9",
++  "version": "0.3.0-alpha.1",
    "engines": {
      "node": "^22.22.3 || ^24.15.0 || >=26.0"
    },
