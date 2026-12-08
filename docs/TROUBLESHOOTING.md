@@ -44,7 +44,7 @@ TLS problem.
 4. Check that the title folder carries `webui/`.
 5. Close and reopen Nuvio after the loader starts.
 
-Use the [startup procedure](OPERATIONS.md#start-after-a-reboot) after a reboot.
+Use the [startup procedure](../README.md#start-here) after a reboot.
 
 ## QR login or focused X fails
 
@@ -75,8 +75,7 @@ different evidence.
 
 The first provider seek guard rejected an empty local media path, and the
 controller still entered the seeking state. The corrected build accepts valid
-provider demuxers and announces only accepted seeks. See the
-[artifact history](VALIDATION.md#artifact-history).
+provider demuxers and announces only accepted seeks.
 
 1. Check the installed eboot hash against the corrected receipt.
 2. Look for the seek request and its result in the private log.
