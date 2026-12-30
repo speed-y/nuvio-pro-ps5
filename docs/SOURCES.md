@@ -11,7 +11,7 @@ identify locally recorded downloads and are not maintainer signatures.
 | [Nuvio TV](https://github.com/NuvioMedia/NuvioTVSmart/tree/f29dda3285231e618fe641d924a1bfab1cfdd033) | `f29dda3285231e618fe641d924a1bfab1cfdd033`, version 1.5.6 | Browser UI and official branding |
 | [EVO Player](https://github.com/sainsaji/EVO-PLAYER-PS5/tree/f6e43e6561796630673f1e20eb1eb67d6428514c) | `f6e43e6561796630673f1e20eb1eb67d6428514c`, v0.13.5 | Native title, bridge, decoder and runtime source |
 | [Unofficial Stremio PS5 port](https://github.com/Sp9nky/unofficial-stremio-ps5-port/tree/a4b12fb515a3044f073f4befba0dd90d8244eddd) | `a4b12fb515a3044f073f4befba0dd90d8244eddd` | Read-only comparison of sandbox networking changes |
-| [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk/releases/tag/v0.43) | v0.43 | Headers, wrappers and payload link inputs |
+| [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50) | v0.50 | Headers, wrappers and payload link inputs |
 | [pacbrew target libraries](https://github.com/ps5-payload-dev/pacbrew-repo/releases/tag/v0.39) | v0.39 | Target libraries only |
 | [FFmpeg](https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz) | 7.1.1 | Target libav* libraries. The build compiles this source and installs it over the sysroot copy |
 | [ps5-homebrew-ui](https://github.com/sainsaji/ps5-homebrew-ui/tree/47f4b9868c33264716b2e92922b0d2c9d0f2ab0f) | `47f4b9868c33264716b2e92922b0d2c9d0f2ab0f` | EVO v0.13.5's UI submodule. The build installs this pinned tree into `third_party/` |
@@ -19,7 +19,7 @@ identify locally recorded downloads and are not maintainer signatures.
 | [ShadowMountPlus scan paths](https://github.com/drakmor/ShadowMountPlus/blob/8b1f48e086bed93e1ad53158d1103054e362f54d/include/sm_paths.h) | `8b1f48e086bed93e1ad53158d1103054e362f54d` | Read-only reference for the default title folders in `scripts/webui_roots.h`. Nuvio copies no code from it |
 | [klogsrv](https://github.com/ps5-payload-dev/klogsrv/releases/tag/v0.9) | v0.9 | Optional diagnostics used in the console session |
 
-The native build takes the SDK from v0.43 and does not use the older host
+The native build takes the SDK from v0.50 and does not use the older host
 toolchain from pacbrew. The pacbrew selection supplies only the target homebrew
 library prefix. The dav1d archive is absent from that selection, and the adapter
 omits the unused link input. The build compiles the FFmpeg 7.1.1 source with
@@ -37,16 +37,17 @@ The requested googlefonts URLs redirect to notofonts/noto-fonts.
 
 ### SDK firmware checks
 
-SDK v0.43's source tag resolves to `d9c9519116944a7f1c22d262012c53b80b3520b7`.
+SDK v0.50's source tag resolves to `4122b714c7e7a9449d403812b9d640bf7a55af3f`.
 These files explain firmware initialization in the unchanged, checksum-pinned SDK input:
 
 | Reference | Locally recorded SHA-256 |
 |---|---|
-| [`crt/kernel.c`](https://github.com/ps5-payload-dev/sdk/blob/d9c9519116944a7f1c22d262012c53b80b3520b7/crt/kernel.c) | `16ca32ffc36309f2caa768d2f4e565f8d31186d7f8625de83bf3f1869e0c81c0` |
-| [`crt/crt.c`](https://github.com/ps5-payload-dev/sdk/blob/d9c9519116944a7f1c22d262012c53b80b3520b7/crt/crt.c) | `f0c9e81e740b6beeda3dd4a62e22751603b310b258b7bb7c0875a4cbdcaa212e` |
+| [`crt/kernel.c`](https://github.com/ps5-payload-dev/sdk/blob/4122b714c7e7a9449d403812b9d640bf7a55af3f/crt/kernel.c) | `03a53e255c4073caad8ebd1320634be7dbcebc8e42ee82f421b6187d1b96d0ac` |
+| [`crt/crt.c`](https://github.com/ps5-payload-dev/sdk/blob/4122b714c7e7a9449d403812b9d640bf7a55af3f/crt/crt.c) | `f0c9e81e740b6beeda3dd4a62e22751603b310b258b7bb7c0875a4cbdcaa212e` |
 
-Inspection date: 2026-10-30. These are reference files, not new build inputs.
+Inspection date: 2026-12-29. These are reference files, not new build inputs.
 `__kernel_init` switches on recognized firmware and returns `-ENOSYS` for an unknown version.
+Compared with v0.43, this version adds firmware 14.00, 14.10, 14.20 and 14.22.
 `__crt_start` requires successful initialization before it calls the payload's `main`.
 Nuvio delegates firmware selection to that runtime instead of copying its version table or adding offsets.
 SDK recognition does not establish console compatibility of Nuvio, the browser or the resident support stack.
@@ -99,7 +100,7 @@ Retrieved on 2026-10-09:
 This is an inspected reference revision, not the console's resident build identity.
 
 The experimental signing profile comes from `samples/install_app/Makefile` in
-the checksum-pinned SDK v0.43 archive. The port uses no kstuff source code.
+the checksum-pinned SDK v0.50 archive. The port uses no kstuff source code.
 
 ## Hardware source
 
