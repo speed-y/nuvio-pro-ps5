@@ -54,12 +54,16 @@ jobs:
           fi
   build:
     needs: verify-version
+    permissions:
+      contents: write
     uses: ./.github/workflows/build.yml
     with:
       release-tag: ${{ needs.verify-version.outputs.tag }}
   macos:
     needs: verify-version
     if: github.event_name == 'workflow_dispatch' && inputs.macos
+    permissions:
+      contents: write
     uses: ./.github/workflows/build.yml
     with:
       runner: macos-14

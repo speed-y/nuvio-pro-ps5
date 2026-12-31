@@ -69,6 +69,8 @@ jobs:
   native-build:
     needs: [check, changes]
     if: needs.changes.outputs.native == 'true'
+    permissions:
+      contents: write
     uses: ./.github/workflows/build.yml
     with:
       run-checks: false
