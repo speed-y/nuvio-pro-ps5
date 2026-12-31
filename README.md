@@ -54,7 +54,7 @@ Controller support is the focus, but system-pointer suppression remains unresolv
 You need a PS5 jailbroken for the current boot, with ShadowMount and an ELF loader
 listening on port **9021**. Do not update the firmware.
 
-This fork extends firmware support through SDK v0.43, rather than keeping the older 13.60-only restriction.
+This fork extends firmware support through SDK v0.50, rather than keeping the older 13.60-only restriction.
 The SDK checks firmware support and rejects unknown versions.
 I've personally tested only **12.70**. Other SDK-recognized versions remain experimental, not confirmed compatible.
 If you try another version, feedback is welcome. Please share your firmware, build version and what works or fails.
@@ -176,7 +176,7 @@ It's still a media player. The classification is a workaround for that home-scre
 
 ## Requirements and codec support
 
-- Firmware recognized by SDK v0.43, ShadowMount and the current boot's ELF loader on port 9021.
+- Firmware recognized by SDK v0.50, ShadowMount and the current boot's ELF loader on port 9021.
 - Personally tested on **12.70** only. Other SDK-recognized firmware versions need community testing.
 - Use FTP for manual installation and updates.
 - Software AV1 through dav1d is not included.

@@ -13,14 +13,14 @@
       "id": "ps5-payload-sdk-prebuilt",
       "kind": "release-archive",
       "role": "Primary toolchain. Prebuilt sysroot (headers, crt objects, stub libs) + host wrapper scripts (prospero-clang, prospero-lld, prospero-deploy).",
-      "url": "https://github.com/ps5-payload-dev/sdk/releases/download/v0.43/ps5-payload-sdk.zip",
-      "tag": "v0.43",
-      "published": "2026-08-29T17:27:58Z",
-      "sha256": "a9cc9929f21b2b2c5d5b309f3bab4997067c45281c0622cf4838b1aecba66fcb",
-      "size_bytes": 8814217,
-      "retrieved": "2026-09-29",
+      "url": "https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip",
+      "tag": "v0.50",
+      "published": "2026-11-19T22:29:51Z",
+      "sha256": "2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2",
+      "size_bytes": 8839112,
+      "retrieved": "2026-12-29",
       "license": "GPL-3.0-or-later (include/freebsd/ is BSD)",
-      "evidence": "[LOCALLY RECORDED] sha256 computed on the host during this repo's initial setup; no upstream checksum exists.",
+      "evidence": "[SOURCE-VERIFIED] GitHub reports this asset digest and a local download reproduced it.",
       "notes": [
         "Explicit LLVM_CONFIG selects the verified host LLVM. SDK knowledge of firmware is not console compatibility."
       ]

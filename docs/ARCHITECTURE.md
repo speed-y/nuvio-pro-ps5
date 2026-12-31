@@ -313,7 +313,7 @@ returned `errno=13` on firmware 13.60. File access alone therefore did not give
 the network permission the proxy needs.
 
 The embedded one-shot helper matches `PPSA99996` and `eboot.bin` before it changes credentials.
-SDK v0.43 initializes firmware-specific support before the helper's `main` and rejects unknown versions.
+SDK v0.50 initializes firmware-specific support before the helper's `main` and rejects unknown versions.
 Nuvio adds no second firmware allowlist to the one-shot helper, legacy watcher or close helper.
 It refuses a missing or ambiguous process match, applies the SDK example's capability and authentication values, then reads them back.
 
