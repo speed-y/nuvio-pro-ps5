@@ -1395,13 +1395,6 @@ def patch_nuvio(nuvio):
     # Form controls otherwise retain the browser's font instead of the theme.
     replace(nuvio/'css/base.css', '\n* {\n',
         '\nbutton,\ninput,\ntextarea,\nselect {\n  font-family: inherit;\n}\n\n* {\n')
-    # These cards paint focus on their artwork. The constrained-mode group
-    # must not add a second perimeter around the artwork and its text.
-    for mode in ('performance-constrained', 'legacy-tizen'):
-        artwork = ''.join(f'.{mode} .{card}.focused,\n' for card in
-            ('series-episode-card', 'detail-morelike-card', 'movie-cast-card', 'series-cast-card'))
-        tail = f'.{mode} .detail-company-card.focused,\n.{mode} .detail-comment-card.focused,'
-        replace(nuvio/'css/components-60.css', artwork + tail, tail)
     replace(nuvio/'css/components-21.css', '.settings-account-signout-button {\n  min-height:',
         '''.settings-account-signout-button {
   width: auto;
@@ -1692,26 +1685,8 @@ def patch_nuvio(nuvio):
         '''                  id="searchInput"
                   ${globalThis.__NUVIO_PS5__ ? 'readonly inputmode="none"' : ''}''')
     replace(search_render,
-        '<span class="search-action-icon material-icons" aria-hidden="true">explore</span>',
-        '''${globalThis.__NUVIO_PS5__ ? '<svg class="search-action-icon" width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5Z"/></svg>' : '<span class="search-action-icon material-icons" aria-hidden="true">explore</span>'}''')
-    replace(search_render,
         '<button class="search-discover-btn focusable" data-action="openDiscover">',
         '<button class="search-discover-btn focusable" data-action="openDiscover" aria-label="${escapeHtml(t("discover_title", {}, "Discover"))}">')
-    replace(search_render,
-        '<span class="material-icons" aria-hidden="true">close</span>',
-        '''${globalThis.__NUVIO_PS5__ ? '<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>' : '<span class="material-icons" aria-hidden="true">close</span>'}''')
-    empty=nuvio/'js/ui/screens/search/searchScreenMethods-02-load-discover-rows.js'
-    old='<span class="search-empty-icon material-icons" aria-hidden="true">search</span>'
-    text=empty.read_text()
-    if text.count(old)!=2:
-        raise RuntimeError('Pinned Search empty icons changed')
-    empty.write_text(text.replace(old,
-        '''${globalThis.__NUVIO_PS5__ ? '<svg class="search-empty-icon" width="136" height="136" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg>' : '<span class="search-empty-icon material-icons" aria-hidden="true">search</span>'}'''))
-    # Upstream 1.3.11 normalizes nullable collection ratings without Number(null).
-    # Request the artwork consumed by mapTraktEntity, as library lists do.
-    replace(nuvio/'js/ui/screens/collection/folderDetailScreenHelpers-04-map-trakt-entity.js',
-        '  url.searchParams.set("page", String(page));',
-        '  url.searchParams.set("extended", "full,images");\n  url.searchParams.set("page", String(page));')
     # Observe existing response parsing without changing its success/error policy.
     replace(nuvio/'js/ui/screens/collection/folderDetailScreenHelpers-02-build-fallback-streaming-sources.js',
         '  const payload = await response.json().catch(() => null);',
@@ -1736,45 +1711,6 @@ def patch_nuvio(nuvio):
       });
       globalThis.__nuvioPs5TmdbResponse?.(response, data, 1);
       return data;''')
-    catalog_order=nuvio/'js/ui/screens/plugin/catalogOrderScreen.js'
-    # Keep select-and-move reorder controls legible without a remote icon font.
-    lock_svg = (
-        '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-        'stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/>'
-        '<path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
-    )
-    replace(catalog_order,
-        '<span class="material-icons">lock</span>',
-        f'''${{globalThis.__NUVIO_PS5__ ? '{lock_svg}' : '<span class="material-icons">lock</span>'}}''')
-    replace(catalog_order,
-        '<span class="material-icons" aria-hidden="true">lock</span>',
-        f'''${{globalThis.__NUVIO_PS5__ ? '{lock_svg}' : '<span class="material-icons" aria-hidden="true">lock</span>'}}''')
-    replace(catalog_order,
-        '                    class="catalog-order-action catalog-order-reorder ${reorderLocked ? "is-disabled" : "catalog-order-focusable"}"',
-        '                    aria-label="${isMoving ? escapeHtml(t("common.done", "Done")) : "Move"}"\n'
-        '                    class="catalog-order-action catalog-order-reorder ${reorderLocked ? "is-disabled" : "catalog-order-focusable"}"')
-    replace(catalog_order,
-        '              <span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>',
-        '''              ${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}''')
-    addon_order=nuvio/'js/ui/screens/plugin/addonOrderScreen.js'
-    replace(addon_order,
-        '                    class="catalog-order-action catalog-order-reorder addon-order-focusable"',
-        '                    aria-label="${isMoving ? escapeHtml(t("collections_done", "Done")) : "Move"}"\n'
-        '                    class="catalog-order-action catalog-order-reorder addon-order-focusable"')
-    replace(addon_order,
-        '                  <span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>',
-        '''                  ${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}''')
-    replace(nuvio/'js/ui/screens/settings/settingsIntegrationDetailMdblist.js',
-        '<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>',
-        '''${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}''')
-    collection_editor=nuvio/'js/ui/screens/collection/collectionEditorScreen.js'
-    ce_text=collection_editor.read_text()
-    for icon, ps5_text in (('check', ''), ('reorder', 'Move')):
-        old=f'<span class="material-icons" aria-hidden="true">{icon}</span>'
-        if ce_text.count(old)!=2:
-            raise RuntimeError(f'Pinned collectionEditorScreen {icon} icon changed')
-        ce_text=ce_text.replace(old, f'''${{globalThis.__NUVIO_PS5__ ? "{ps5_text}" : '{old}'}}''')
-    collection_editor.write_text(ce_text)
     detail=nuvio/'js/ui/screens/detail'
     back=detail/'metaDetailsScreenMethods-05-resolve-initial-selected-season.js'
     back.write_text(patch_detail_back(back.read_text()))
@@ -1883,13 +1819,6 @@ def patch_nuvio(nuvio):
     replace(nuvio/'js/core/player/playerControllerMethods-20-flush-progress.js',
         "        session.completedKeys.add(progressKey);",
         "        completedKeys.add(progressKey);")
-    # A saved PREFERRED_ONLY startup mode must still limit subtitles when the
-    # newer preferred-language flag is off.
-    replace(nuvio/'js/ui/screens/player/playerScreenMethods-68-load-subtitles.js',
-        "        const preferredOnly = Boolean(subtitleSettings.subtitleStyle?.showOnlyPreferredLanguages);",
-        """        const preferredOnly =
-          subtitleSettings.addonSubtitleStartupMode === \"PREFERRED_ONLY\" ||
-          (subtitleSettings.addonSubtitleStartupMode === \"ALL_SUBTITLES\" && subtitleSettings.subtitleStyle?.showOnlyPreferredLanguages);""")
     # Hide a Home catalog only when search is required, not when any extra is.
     replace(nuvio/'js/core/addons/homeCatalogs.js',
         """export function catalogShouldShowOnHome(catalog = {}) {

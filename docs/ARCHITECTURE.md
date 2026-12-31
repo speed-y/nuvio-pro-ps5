@@ -117,7 +117,7 @@ Detail Back pops an existing Search history entry instead of leaving a duplicate
 There is no typing timeout or one-shot limit. Search without a history predecessor sends Back to Home after dismissing actions.
 The keyboard passes host browser checks. Actual PS5 key mapping, IME suppression and repeated entry remain pending console validation.
 The adapter leaves undocumented browser IME pointers and control bits unchanged.
-Search uses local SVGs for Discover, empty-state search and recent-history removal, without a remote icon font.
+Search uses the bundled Material Icons font for Discover, empty-state search and recent-history removal.
 The controller menu remains an item-action fallback containing Player settings and Display diagnostics.
 Display diagnostics reads the CSS viewport, pixel ratio, screen dimensions and visual viewport without changing settings or writing logs.
 Viewport multiplied by DPR is an estimate, not proof of the internal browser surface or HDMI output resolution.

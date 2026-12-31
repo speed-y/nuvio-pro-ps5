@@ -90,29 +90,7 @@
  .detail-morelike-poster-image {
 --- a/css/components-60.css
 +++ b/css/components-60.css
-@@ -220,10 +220,6 @@
-   will-change: auto !important;
- }
- 
--.performance-constrained .series-episode-card.focused,
--.performance-constrained .detail-morelike-card.focused,
--.performance-constrained .movie-cast-card.focused,
--.performance-constrained .series-cast-card.focused,
- .performance-constrained .detail-company-card.focused,
- .performance-constrained .detail-comment-card.focused,
- .performance-constrained .series-season-btn.focused {
-@@ -245,10 +241,6 @@
-     inset 0 0 0 8px var(--bg-color, #0d0d0d) !important;
- }
- 
--.legacy-tizen .series-episode-card.focused,
--.legacy-tizen .detail-morelike-card.focused,
--.legacy-tizen .movie-cast-card.focused,
--.legacy-tizen .series-cast-card.focused,
- .legacy-tizen .detail-company-card.focused,
- .legacy-tizen .detail-comment-card.focused,
- .legacy-tizen .series-season-btn.focused {
-@@ -402,3 +394,321 @@
+@@ -402,3 +402,321 @@
    transform: none !important;
    will-change: auto !important;
  }
@@ -2725,43 +2703,6 @@
          return null;
        }
        const snapshot = LocalStore.get(WEBOS_RESUME_ROUTE_KEY, null);
---- a/js/ui/screens/collection/collectionEditorScreen.js
-+++ b/js/ui/screens/collection/collectionEditorScreen.js
-@@ -593,14 +593,14 @@
-                 folderReorder.movingId === folder.id
-                   ? `<button type="button" class="collections-action collections-focusable"
-                       data-focus-key="folder:${escapeHtml(folder.id)}:reorder" data-action="folderDone" data-index="${index}">
--                      <span class="material-icons" aria-hidden="true">check</span>
-+                      ${globalThis.__NUVIO_PS5__ ? "" : '<span class="material-icons" aria-hidden="true">check</span>'}
-                       <span class="reorder-done-label">${escapeHtml(t("collections_done", "Done"))}</span>
-                     </button>`
-                   : folderReorder.locked
-                     ? ""
-                     : `<button type="button" class="collections-action collections-focusable"
-                       data-focus-key="folder:${escapeHtml(folder.id)}:reorder" data-action="folderReorder" data-index="${index}">
--                      <span class="material-icons" aria-hidden="true">reorder</span>
-+                      ${globalThis.__NUVIO_PS5__ ? "Move" : '<span class="material-icons" aria-hidden="true">reorder</span>'}
-                     </button>
-                     <button type="button" class="collections-action collections-focusable"
-                       data-focus-key="folder:${escapeHtml(folder.id)}" data-action="editFolder" data-index="${index}">
-@@ -734,7 +734,7 @@
-                 this.reorderSourceKeys?.get(source) === sourceMovingKey
-                   ? `<button type="button" class="collections-action collections-focusable"
-                       data-focus-key="source:${index}:reorder" data-action="sourceDone" data-index="${index}">
--                      <span class="material-icons" aria-hidden="true">check</span>
-+                      ${globalThis.__NUVIO_PS5__ ? "" : '<span class="material-icons" aria-hidden="true">check</span>'}
-                       <span class="reorder-done-label">${escapeHtml(t("collections_done", "Done"))}</span>
-                     </button>`
-                   : sourceReorderLocked
-@@ -749,7 +749,7 @@
-                       }
-                       <button type="button" class="collections-action collections-focusable"
-                               data-focus-key="source:${index}:reorder" data-action="sourceReorder" data-index="${index}">
--                        <span class="material-icons" aria-hidden="true">reorder</span>
-+                        ${globalThis.__NUVIO_PS5__ ? "Move" : '<span class="material-icons" aria-hidden="true">reorder</span>'}
-                       </button>
-                       <button type="button" class="collections-action collections-focusable collections-action-danger"
-                               data-focus-key="source:${index}:remove" data-action="sourceRemove" data-index="${index}">
 --- a/js/ui/screens/collection/folderDetailScreenHelpers-02-build-fallback-streaming-sources.js
 +++ b/js/ui/screens/collection/folderDetailScreenHelpers-02-build-fallback-streaming-sources.js
 @@ -147,7 +147,9 @@
@@ -2775,16 +2716,6 @@
    if (!response.ok) {
      throw new Error(String(payload?.message || payload?.error || response.statusText || "Request failed"));
    }
---- a/js/ui/screens/collection/folderDetailScreenHelpers-04-map-trakt-entity.js
-+++ b/js/ui/screens/collection/folderDetailScreenHelpers-04-map-trakt-entity.js
-@@ -39,6 +39,7 @@
-     `${String(TRAKT_API_URL || "https://api.trakt.tv").replace(/\/+$/, "")}/lists/${encodeURIComponent(String(source.traktListId || ""))}/items/${mediaType}`
-   );
-   url.searchParams.set("extended", "full,images");
-+  url.searchParams.set("extended", "full,images");
-   url.searchParams.set("page", String(page));
-   url.searchParams.set("limit", String(TRAKT_PAGE_SIZE));
-   url.searchParams.set("sort_by", String(source.sortBy || "rank"));
 --- a/js/ui/screens/detail/metaDetailsScreenMethods-03-load-detail.js
 +++ b/js/ui/screens/detail/metaDetailsScreenMethods-03-load-detail.js
 @@ -238,7 +238,8 @@
@@ -3424,7 +3355,7 @@
  import { computeOpenSubtitlesHash } from "../../../core/player/openSubtitlesHash.js";
  
  export function createPlayerScreenMethods68() {
-@@ -6,71 +8,63 @@
+@@ -6,69 +8,59 @@
    const UNKNOWN_SUBTITLE_LANGUAGES = new Set(["", "und", "unk", "unknown", SUBTITLE_LANGUAGE_UNKNOWN_KEY]);
  
    return {
@@ -3540,14 +3471,9 @@
 +      const publishSubtitles = (repositorySubtitles) => {
 +        if (!current()) return;
          const subtitleSettings = PlayerSettingsStore.get();
--        const preferredOnly = Boolean(subtitleSettings.subtitleStyle?.showOnlyPreferredLanguages);
-+        const preferredOnly =
-+          subtitleSettings.addonSubtitleStartupMode === "PREFERRED_ONLY" ||
-+          (subtitleSettings.addonSubtitleStartupMode === "ALL_SUBTITLES" && subtitleSettings.subtitleStyle?.showOnlyPreferredLanguages);
+         const preferredOnly = Boolean(subtitleSettings.subtitleStyle?.showOnlyPreferredLanguages);
          const preferredTargets = preferredOnly ? new Set(this.getStartupPreferredSubtitleLanguageTargets()) : new Set();
-         // Without a preferred language the filter does nothing (Android parity), and subtitles with no
-         // usable language tag stay visible under Unknown since releases often mislabel them.
-@@ -98,12 +92,77 @@
+@@ -98,12 +90,77 @@
            }
          }
          this.refreshTrackDialogs();
@@ -3626,48 +3552,6 @@
            this.subtitleLoading = false;
            this.refreshTrackDialogs();
            this.reapplyPendingWebOsAddonSubtitle?.();
---- a/js/ui/screens/plugin/addonOrderScreen.js
-+++ b/js/ui/screens/plugin/addonOrderScreen.js
-@@ -78,11 +78,12 @@
-             locked
-               ? ""
-               : `<button type="button"
-+                    aria-label="${isMoving ? escapeHtml(t("collections_done", "Done")) : "Move"}"
-                     class="catalog-order-action catalog-order-reorder addon-order-focusable"
-                     data-index="${index}" data-url="${escapeHtml(addon.url)}"
-                     data-action="${isMoving ? "done" : "reorder"}"
-                     tabindex="-1">
--                  <span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>
-+                  ${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}
-                   ${isMoving ? `<span class="catalog-order-done-label">${escapeHtml(t("collections_done", "Done"))}</span>` : ""}
-                 </button>`
-           }
---- a/js/ui/screens/plugin/catalogOrderScreen.js
-+++ b/js/ui/screens/plugin/catalogOrderScreen.js
-@@ -248,11 +248,12 @@
-         }
- 
-         const reorderControl = item.isPinnedToTop
--          ? `<span class="catalog-order-action catalog-order-pinned-mark" aria-hidden="true"><span class="material-icons">lock</span></span>`
-+          ? `<span class="catalog-order-action catalog-order-pinned-mark" aria-hidden="true">${globalThis.__NUVIO_PS5__ ? '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>' : '<span class="material-icons">lock</span>'}</span>`
-           : `<button type="button"
-+                    aria-label="${isMoving ? escapeHtml(t("common.done", "Done")) : "Move"}"
-                     class="catalog-order-action catalog-order-reorder ${reorderLocked ? "is-disabled" : "catalog-order-focusable"}"
-                     ${reorderLocked ? 'tabindex="-1" aria-disabled="true"' : `data-row="${index}" data-col="0" data-action="${isMoving ? "done" : "reorder"}" data-key="${escapeHtml(item.key)}" tabindex="-1"`}>
--              <span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>
-+              ${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}
-               ${isMoving ? `<span class="catalog-order-done-label">${escapeHtml(t("common.done", "Done"))}</span>` : ""}
-             </button>`;
- 
-@@ -291,7 +292,7 @@
-           </section>
-         </main>
-         <div class="catalog-order-pinned-notice hidden" role="status">
--          <span class="material-icons" aria-hidden="true">lock</span>
-+          ${globalThis.__NUVIO_PS5__ ? '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>' : '<span class="material-icons" aria-hidden="true">lock</span>'}
-           <span>${escapeHtml(t("catalog_order_pin_to_move_toast", "Remove pin to top from collection to move"))}</span>
-         </div>
-       </div>
 --- a/js/ui/screens/search/searchScreenMethods-01-get-route-state-key.js
 +++ b/js/ui/screens/search/searchScreenMethods-01-get-route-state-key.js
 @@ -1,3 +1,4 @@
@@ -3715,48 +3599,17 @@
  
        void sidebarProfilePromise.then((profile) => {
          if (!profile || routeLoadToken !== this.loadToken || Router.getCurrent() !== "search") {
---- a/js/ui/screens/search/searchScreenMethods-02-load-discover-rows.js
-+++ b/js/ui/screens/search/searchScreenMethods-02-load-discover-rows.js
-@@ -272,7 +272,7 @@
-         if (this.mode === "search") {
-           return `
-               <div class="search-empty-state search-empty-state-results">
--                <span class="search-empty-icon material-icons" aria-hidden="true">search</span>
-+                ${globalThis.__NUVIO_PS5__ ? '<svg class="search-empty-icon" width="136" height="136" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg>' : '<span class="search-empty-icon material-icons" aria-hidden="true">search</span>'}
-                 <h2>${escapeHtml(t("search_no_results_title", {}, "No Results"))}</h2>
-                 <p>${escapeHtml(t("search_no_results_subtitle", {}, "Try searching with different keywords"))}</p>
-               </div>
-@@ -283,7 +283,7 @@
-         }
-         return `
-             <div class="search-empty-state">
--              <span class="search-empty-icon material-icons" aria-hidden="true">search</span>
-+              ${globalThis.__NUVIO_PS5__ ? '<svg class="search-empty-icon" width="136" height="136" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg>' : '<span class="search-empty-icon material-icons" aria-hidden="true">search</span>'}
-               <h2>${escapeHtml(t("search_start_title", {}, "Start Searching"))}</h2>
-               <p>${escapeHtml(
-                 this.layoutPrefs?.discoverLocation === "in_search"
 --- a/js/ui/screens/search/searchScreenMethods-03-render-recent-searches.js
 +++ b/js/ui/screens/search/searchScreenMethods-03-render-recent-searches.js
-@@ -58,7 +58,7 @@
-                         data-query="${escapeHtml(query)}"
-                         data-row-key="${escapeHtml(rowKey)}"
-                         aria-label="${escapeHtml(`${closeLabel} ${query}`)}"
--                      ><span class="material-icons" aria-hidden="true">close</span></button>
-+                      >${globalThis.__NUVIO_PS5__ ? '<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>' : '<span class="material-icons" aria-hidden="true">close</span>'}</button>
-                     </div>
-                   `;
-                 })
-@@ -84,8 +84,8 @@
+@@ -84,7 +84,7 @@
                  ${
                    this.layoutPrefs?.discoverLocation === "in_search"
                      ? `
 -                  <button class="search-discover-btn focusable" data-action="openDiscover">
--                    <span class="search-action-icon material-icons" aria-hidden="true">explore</span>
 +                  <button class="search-discover-btn focusable" data-action="openDiscover" aria-label="${escapeHtml(t("discover_title", {}, "Discover"))}">
-+                    ${globalThis.__NUVIO_PS5__ ? '<svg class="search-action-icon" width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5Z"/></svg>' : '<span class="search-action-icon material-icons" aria-hidden="true">explore</span>'}
+                     <span class="search-action-icon material-icons" aria-hidden="true">explore</span>
                    </button>
                  `
-                     : ""
 @@ -104,6 +104,7 @@
                  <div class="search-input-wrap">
                    <input
@@ -3781,17 +3634,6 @@
      },
      cleanup() {
        this.loadToken = (this.loadToken || 0) + 1;
---- a/js/ui/screens/settings/settingsIntegrationDetailMdblist.js
-+++ b/js/ui/screens/settings/settingsIntegrationDetailMdblist.js
-@@ -87,7 +87,7 @@
-   const reorderButton = (provider, disabled) => {
-     const isMoving = movingProvider === provider;
-     const key = isMoving ? `integration:mdblist:done:${provider}` : `integration:mdblist:reorder:${provider}`;
--    return `<button class="settings-action-row settings-mdb-order-reorder${disabled && !isMoving ? " is-disabled" : " settings-content-focusable focusable"}${isMoving ? " is-moving" : ""}" data-zone="content" ${this.registerAction(key, this.actionMap.get(key))} ${disabled && !isMoving ? 'disabled aria-disabled="true"' : ""} aria-label="${internals.escapeAttribute(isMoving ? t("collections_done", "Done") : t("cd_reorder", "Reorder"))}"><span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>${isMoving ? `<span class="reorder-done-label">${internals.escapeHtml(t("collections_done", "Done"))}</span>` : ""}</button>`;
-+    return `<button class="settings-action-row settings-mdb-order-reorder${disabled && !isMoving ? " is-disabled" : " settings-content-focusable focusable"}${isMoving ? " is-moving" : ""}" data-zone="content" ${this.registerAction(key, this.actionMap.get(key))} ${disabled && !isMoving ? 'disabled aria-disabled="true"' : ""} aria-label="${internals.escapeAttribute(isMoving ? t("collections_done", "Done") : t("cd_reorder", "Reorder"))}">${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}${isMoving ? `<span class="reorder-done-label">${internals.escapeHtml(t("collections_done", "Done"))}</span>` : ""}</button>`;
-   };
- 
-   return `
 --- a/js/ui/screens/settings/settingsScreenHelpers-04-row-icons.js
 +++ b/js/ui/screens/settings/settingsScreenHelpers-04-row-icons.js
 @@ -41,7 +41,9 @@

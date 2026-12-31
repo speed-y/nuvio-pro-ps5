@@ -16,6 +16,24 @@ from scripts import subtitle_handoff
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def polished_loader():
+    import polish
+    pin = next(p for p in json.loads((ROOT / 'deps.lock').read_text())['artifacts']
+               if p['id'] == 'nuvio-tv-source')
+    archive = Path(os.environ.get('NUVIO_CACHE_DIR', ROOT / '.cache')) / pin['cache_file']
+    if not archive.exists():
+        raise unittest.SkipTest('Pinned Nuvio archive not cached; no network fetch')
+    with archive.open('rb') as handle:
+        if hashlib.file_digest(handle, 'sha256').hexdigest() != pin['sha256']:
+            raise RuntimeError('Cached Nuvio archive checksum mismatch')
+    with tempfile.TemporaryDirectory() as directory:
+        with tarfile.open(archive) as handle:
+            handle.extractall(directory, filter='data')
+        nuvio = Path(directory) / pin['directory']
+        polish.patch_nuvio(nuvio)
+        return (nuvio / 'js/ui/screens/player/playerScreenMethods-68-load-subtitles.js').read_text()
+
+
 def frontend_file(relative):
     pin = next(p for p in json.loads((ROOT / 'deps.lock').read_text())['artifacts']
                if p['id'] == 'nuvio-tv-source')
@@ -31,8 +49,7 @@ def frontend_file(relative):
 
 class SubtitleHandoffTests(unittest.TestCase):
     def test_real_repository_publishes_before_slow_addon_or_candidate_id(self):
-        loader = subtitle_handoff.patch_loader_source(frontend_file(
-            'js/ui/screens/player/playerScreenMethods-68-load-subtitles.js'))
+        loader = polished_loader()
         original_repository = frontend_file('js/data/repository/subtitleRepository.js')
         repository = subtitle_handoff.patch_repository_source(original_repository)
         merge = frontend_file('js/ui/screens/player/playerScreenMethods-12-normalize-embedded-audio-tracks.js')
