@@ -124,7 +124,7 @@ to `build/EVO-PLAYER-PS5-*/output/app/PPSA99996/` and the helpers to
 - During a native Skip intro, Skip recap or Skip credits prompt, press R1 to skip.
 - Otherwise, R1 starts the next episode when its prompt appears. Without either prompt, R1 keeps its chapter action.
 - During the next-episode prompt, L1 selects Keep watching and cancels that episode's automatic transition.
-- Skipping requires Settings > Playback > Skip Intro and available IntroDB timestamps.
+- Skipping requires Settings > Playback > Skip Intro and available skip timestamps.
 - Native playback honors the individual Auto-skip intro, recap, outro and movie-credits settings. Disabled types keep manual prompts.
 - Player settings opens the native EVO interface. Playback started there keeps
   EVO's own stop confirmation.

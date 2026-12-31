@@ -1066,6 +1066,90 @@ def patch_release_check(nuvio):
     replace(service,
         'const LATEST_RELEASE_URL = "https://api.github.com/repos/NuvioMedia/NuvioTVSmart/releases/latest";',
         'const LATEST_RELEASE_URL = "https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases?per_page=30";')
+    replace(service, '''export function isRemoteAppVersionNewer(remote, local) {
+  const remoteParts = parseAppVersionParts(remote);
+  const localParts = parseAppVersionParts(local);
+
+  if (!remoteParts || !localParts) {
+    const normalizedRemote = normalizeAppVersion(remote);
+    const normalizedLocal = normalizeAppVersion(local);
+    return Boolean(normalizedRemote && normalizedLocal && normalizedRemote !== normalizedLocal);
+  }
+
+  const length = Math.max(remoteParts.length, localParts.length);
+  for (let index = 0; index < length; index += 1) {
+    const remotePart = remoteParts[index] || 0;
+    const localPart = localParts[index] || 0;
+    if (remotePart !== localPart) {
+      return remotePart > localPart;
+    }
+  }
+  return false;
+}''', '''function parseForkVersion(raw) {
+  const normalized = normalizeAppVersion(raw);
+  const match = normalized.match(/^(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z.-]+))?$/);
+  if (!match) {
+    return null;
+  }
+  return {
+    core: [Number(match[1]), Number(match[2]), Number(match[3])],
+    pre: match[4] ? match[4].split(".") : null
+  };
+}
+
+function comparePrerelease(remote, local) {
+  if (remote === null && local === null) {
+    return 0;
+  }
+  // A version without a prerelease suffix is newer than the same core version with one.
+  if (remote === null) {
+    return 1;
+  }
+  if (local === null) {
+    return -1;
+  }
+  const length = Math.max(remote.length, local.length);
+  for (let index = 0; index < length; index += 1) {
+    if (remote[index] === undefined) {
+      return -1;
+    }
+    if (local[index] === undefined) {
+      return 1;
+    }
+    const remoteNumeric = /^\\d+$/.test(remote[index]);
+    const localNumeric = /^\\d+$/.test(local[index]);
+    if (remoteNumeric && localNumeric) {
+      const delta = Number(remote[index]) - Number(local[index]);
+      if (delta !== 0) {
+        return delta;
+      }
+      continue;
+    }
+    if (remoteNumeric !== localNumeric) {
+      return remoteNumeric ? -1 : 1;
+    }
+    if (remote[index] !== local[index]) {
+      return remote[index] < local[index] ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+export function isRemoteAppVersionNewer(remote, local) {
+  const remoteVersion = parseForkVersion(remote);
+  const localVersion = parseForkVersion(local);
+  if (!remoteVersion || !localVersion) {
+    const normalizedRemote = normalizeAppVersion(remote);
+    const normalizedLocal = normalizeAppVersion(local);
+    return Boolean(normalizedRemote && normalizedLocal && normalizedRemote !== normalizedLocal);
+  }
+  for (let index = 0; index < 3; index += 1) {
+    if (remoteVersion.core[index] !== localVersion.core[index]) {
+      return remoteVersion.core[index] > localVersion.core[index];
+    }
+  }
+  return comparePrerelease(remoteVersion.pre, localVersion.pre) > 0;
+}''')
     replace(service, '''export function parseLatestRelease(release) {
   if (!release || release.draft || release.prerelease) {
     return null;
@@ -1081,7 +1165,9 @@ def patch_release_check(nuvio):
     title: String(release.name || tag).trim() || tag,
     notes: String(release.body || "").trim(),
     releaseUrl: String(release.html_url || "").trim() || null,
-    webosPackage: parseWebosPackage(release, tag)
+    webosPackage: parseWebosPackage(release, tag),
+    tizenPackage: parseTizenPackage(release, tag),
+    vidaaPackage: parseVidaaPackage(release, tag)
   };
 }''', '''const FORK_VERSION_TAG = /^v?(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)$/;
 
@@ -1134,9 +1220,20 @@ export function chooseNewestRelease(releases, currentVersion) {
   }
   return best;
 }''')
-    replace(service, '''      const release = parseLatestRelease(await response.json());
+    replace(service, '''      const payload = await response.json();
+      if (platform === "vega" && !hasVegaPackage(payload)) return null;
+      const release = parseLatestRelease(payload);
       if (!release || !isRemoteAppVersionNewer(release.tag, currentVersion)) {
         return null;
+      }
+      // The release workflow uploads the packages a few minutes after publishing,
+      // and both self-update and Nuvio TV Installer need them.
+      if (platform === "tizen" && !release.tizenPackage) return null;
+      if (platform === "webos" && !release.webosPackage) return null;
+      if (platform === "vidaa" && !release.vidaaPackage) return null;
+      if (platform === "vega") {
+        release.vegaPackage = globalThis.__NUVIO_VEGA_UPDATE__?.packageFor(payload) || null;
+        release.assetSizeBytes = release.vegaPackage?.size || 0;
       }
       return release;''',
         '''      const release = chooseNewestRelease(await response.json(), currentVersion);
@@ -1145,12 +1242,12 @@ export function chooseNewestRelease(releases, currentVersion) {
                     nuvio/'js/core/update/ps5SelfUpdate.js')
     prompt = nuvio/'js/ui/components/appUpdatePrompt.js'
     replace(prompt,
-        'import { resolveHomebrewInstaller } from "../../core/update/homebrewUpdateInstaller.js";',
-        'import { resolveHomebrewInstaller } from "../../core/update/homebrewUpdateInstaller.js";\n'
+        'import { resolveTizenSelfUpdater } from "../../core/update/tizenSelfUpdate.js";',
+        'import { resolveTizenSelfUpdater } from "../../core/update/tizenSelfUpdate.js";\n'
         'import { resolvePs5Installer } from "../../core/update/ps5SelfUpdate.js";')
     replace(prompt,
-        '{ documentRef = globalThis.document, onClose, resolveInstaller = resolveHomebrewInstaller } = {}',
-        '{ documentRef = globalThis.document, onClose, resolveInstaller = (u) => (globalThis.__NUVIO_PS5__ ? resolvePs5Installer(u) : resolveHomebrewInstaller(u)) } = {}')
+        '{ documentRef = globalThis.document, onClose, resolveInstaller = resolveUpdateInstaller } = {}',
+        '{ documentRef = globalThis.document, onClose, resolveInstaller = (u) => (globalThis.__NUVIO_PS5__ ? resolvePs5Installer(u) : resolveUpdateInstaller(u)) } = {}')
     replace(prompt, '''      await installer.install(({ installing, percent }) => {
         if (installing) {
           setLabel(t("update_installing_ellipsis", "Installing…"));
@@ -1203,19 +1300,31 @@ export function chooseNewestRelease(releases, currentVersion) {
       notifyClosed();
     }''')
     replace(prompt, '''        dialog?.setSubtitle(
-          t(
-            "update_homebrew_available",
-            "Install this update through Homebrew Channel. The app closes when it is done."
-          )
+          Platform.isTizen()
+            ? t(
+                "update_tizen_self_available",
+                "Install this update directly on the TV. The app restarts when it is done."
+              )
+            : t(
+                "update_homebrew_available",
+                "Install this update through Homebrew Channel. The app closes when it is done."
+              )
         );''', '''        dialog?.setSubtitle(
-          resolved.subtitle || t(
-            "update_homebrew_available",
-            "Install this update through Homebrew Channel. The app closes when it is done."
-          )
+          resolved.subtitle || (Platform.isTizen()
+            ? t(
+                "update_tizen_self_available",
+                "Install this update directly on the TV. The app restarts when it is done."
+              )
+            : t(
+                "update_homebrew_available",
+                "Install this update through Homebrew Channel. The app closes when it is done."
+              ))
         );''')
     replace(prompt, '''    subtitle: t(
-      "update_installer_required",
-      "Use Nuvio TV Installer to update the app on your TV."
+      Platform.isVidaa() ? "update_vidaa_installer_required" : "update_installer_required",
+      Platform.isVidaa()
+        ? "Use Nuvio TV Installer to update the app, then restart the TV."
+        : "Use Nuvio TV Installer to update the app on your TV."
     ),''', '''    subtitle: t(
       "update_installer_required",
       "Download the newer Nuvio Pro package from this project's GitHub releases."
@@ -1237,6 +1346,25 @@ export function chooseNewestRelease(releases, currentVersion) {
   if (update.downloadUrl && update.downloadUrl !== update.releaseUrl) {
     addLink("Download package", update.downloadUrl);
   }''')
+    # The fork serves only its own releases. Drop unused store-package helpers
+    # that still name the official Nuvio TV downloads.
+    source = service.read_text()
+    start = source.find('// The release\'s webOS package')
+    end = source.find('const FORK_VERSION_TAG')
+    if start < 0 or end < 0 or end <= start:
+        raise RuntimeError('Pinned update package helpers changed')
+    source = source[:start] + source[end:]
+    start = source.find('// Only advertise a sideload update')
+    end = source.find('export async function getLatestAppUpdate')
+    if start < 0 or end < 0 or end <= start:
+        raise RuntimeError('Pinned Vega package helper changed')
+    service.write_text(source[:start] + source[end:])
+    replace(prompt,
+        '"VIDAA updates are installed with Nuvio TV Installer on the same network. Install the new package over the current version, then restart the TV so the local service loads it. App data and settings are kept."',
+        '"Download the newer Nuvio Pro package from this project\'s GitHub releases."')
+    replace(prompt,
+        '"This update requires a manual installation with Nuvio TV Installer: it cannot be installed directly on the TV. Once this version is installed, future ordinary updates will install automatically on the TV."',
+        '"Download the newer Nuvio Pro package from this project\'s GitHub releases."')
 
 
 def patch_nuvio(nuvio):
@@ -1267,13 +1395,6 @@ def patch_nuvio(nuvio):
     # Form controls otherwise retain the browser's font instead of the theme.
     replace(nuvio/'css/base.css', '\n* {\n',
         '\nbutton,\ninput,\ntextarea,\nselect {\n  font-family: inherit;\n}\n\n* {\n')
-    # These cards paint focus on their artwork. The constrained-mode group
-    # must not add a second perimeter around the artwork and its text.
-    for mode in ('performance-constrained', 'legacy-tizen'):
-        artwork = ''.join(f'.{mode} .{card}.focused,\n' for card in
-            ('series-episode-card', 'detail-morelike-card', 'movie-cast-card', 'series-cast-card'))
-        tail = f'.{mode} .detail-company-card.focused,\n.{mode} .detail-comment-card.focused,'
-        replace(nuvio/'css/components-60.css', artwork + tail, tail)
     replace(nuvio/'css/components-21.css', '.settings-account-signout-button {\n  min-height:',
         '''.settings-account-signout-button {
   width: auto;
@@ -1519,8 +1640,8 @@ def patch_nuvio(nuvio):
 
   async onKeyDown(event) {''')
     search=nuvio/'js/ui/screens/search/searchScreenMethods-01-get-route-state-key.js'
-    replace(search, '/* eslint-disable no-unused-vars */',
-        '/* eslint-disable no-unused-vars */\nimport { requestPs5SearchKeyboard } from "../../navigation/ps5-text-input.js";')
+    replace(search, 'import * as internals from "./searchScreen.js";',
+        'import { requestPs5SearchKeyboard } from "../../navigation/ps5-text-input.js";\nimport * as internals from "./searchScreen.js";')
     replace(search, '      this.render();\n\n      void sidebarProfilePromise.then',
         '      this.render();\n      void requestPs5SearchKeyboard(navigationContext);\n\n      void sidebarProfilePromise.then')
     replace(search,
@@ -1564,26 +1685,8 @@ def patch_nuvio(nuvio):
         '''                  id="searchInput"
                   ${globalThis.__NUVIO_PS5__ ? 'readonly inputmode="none"' : ''}''')
     replace(search_render,
-        '<span class="search-action-icon material-icons" aria-hidden="true">explore</span>',
-        '''${globalThis.__NUVIO_PS5__ ? '<svg class="search-action-icon" width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m16 8-2.5 5.5L8 16l2.5-5.5Z"/></svg>' : '<span class="search-action-icon material-icons" aria-hidden="true">explore</span>'}''')
-    replace(search_render,
         '<button class="search-discover-btn focusable" data-action="openDiscover">',
         '<button class="search-discover-btn focusable" data-action="openDiscover" aria-label="${escapeHtml(t("discover_title", {}, "Discover"))}">')
-    replace(search_render,
-        '<span class="material-icons" aria-hidden="true">close</span>',
-        '''${globalThis.__NUVIO_PS5__ ? '<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>' : '<span class="material-icons" aria-hidden="true">close</span>'}''')
-    empty=nuvio/'js/ui/screens/search/searchScreenMethods-02-load-discover-rows.js'
-    old='<span class="search-empty-icon material-icons" aria-hidden="true">search</span>'
-    text=empty.read_text()
-    if text.count(old)!=2:
-        raise RuntimeError('Pinned Search empty icons changed')
-    empty.write_text(text.replace(old,
-        '''${globalThis.__NUVIO_PS5__ ? '<svg class="search-empty-icon" width="136" height="136" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg>' : '<span class="search-empty-icon material-icons" aria-hidden="true">search</span>'}'''))
-    # Upstream 1.3.11 normalizes nullable collection ratings without Number(null).
-    # Request the artwork consumed by mapTraktEntity, as library lists do.
-    replace(nuvio/'js/ui/screens/collection/folderDetailScreenHelpers-04-map-trakt-entity.js',
-        '  url.searchParams.set("page", String(page));',
-        '  url.searchParams.set("extended", "full,images");\n  url.searchParams.set("page", String(page));')
     # Observe existing response parsing without changing its success/error policy.
     replace(nuvio/'js/ui/screens/collection/folderDetailScreenHelpers-02-build-fallback-streaming-sources.js',
         '  const payload = await response.json().catch(() => null);',
@@ -1608,45 +1711,6 @@ def patch_nuvio(nuvio):
       });
       globalThis.__nuvioPs5TmdbResponse?.(response, data, 1);
       return data;''')
-    catalog_order=nuvio/'js/ui/screens/plugin/catalogOrderScreen.js'
-    # Keep select-and-move reorder controls legible without a remote icon font.
-    lock_svg = (
-        '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-        'stroke-width="2" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/>'
-        '<path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>'
-    )
-    replace(catalog_order,
-        '<span class="material-icons">lock</span>',
-        f'''${{globalThis.__NUVIO_PS5__ ? '{lock_svg}' : '<span class="material-icons">lock</span>'}}''')
-    replace(catalog_order,
-        '<span class="material-icons" aria-hidden="true">lock</span>',
-        f'''${{globalThis.__NUVIO_PS5__ ? '{lock_svg}' : '<span class="material-icons" aria-hidden="true">lock</span>'}}''')
-    replace(catalog_order,
-        '                    class="catalog-order-action catalog-order-reorder ${reorderLocked ? "is-disabled" : "catalog-order-focusable"}"',
-        '                    aria-label="${isMoving ? escapeHtml(t("common.done", "Done")) : "Move"}"\n'
-        '                    class="catalog-order-action catalog-order-reorder ${reorderLocked ? "is-disabled" : "catalog-order-focusable"}"')
-    replace(catalog_order,
-        '              <span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>',
-        '''              ${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}''')
-    addon_order=nuvio/'js/ui/screens/plugin/addonOrderScreen.js'
-    replace(addon_order,
-        '                    class="catalog-order-action catalog-order-reorder addon-order-focusable"',
-        '                    aria-label="${isMoving ? escapeHtml(t("collections_done", "Done")) : "Move"}"\n'
-        '                    class="catalog-order-action catalog-order-reorder addon-order-focusable"')
-    replace(addon_order,
-        '                  <span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>',
-        '''                  ${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}''')
-    replace(nuvio/'js/ui/screens/settings/settingsIntegrationDetailMdblist.js',
-        '<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>',
-        '''${globalThis.__NUVIO_PS5__ ? (isMoving ? "" : "Move") : `<span class="material-icons" aria-hidden="true">${isMoving ? "check" : "reorder"}</span>`}''')
-    collection_editor=nuvio/'js/ui/screens/collection/collectionEditorScreen.js'
-    ce_text=collection_editor.read_text()
-    for icon, ps5_text in (('check', ''), ('reorder', 'Move')):
-        old=f'<span class="material-icons" aria-hidden="true">{icon}</span>'
-        if ce_text.count(old)!=2:
-            raise RuntimeError(f'Pinned collectionEditorScreen {icon} icon changed')
-        ce_text=ce_text.replace(old, f'''${{globalThis.__NUVIO_PS5__ ? "{ps5_text}" : '{old}'}}''')
-    collection_editor.write_text(ce_text)
     detail=nuvio/'js/ui/screens/detail'
     back=detail/'metaDetailsScreenMethods-05-resolve-initial-selected-season.js'
     back.write_text(patch_detail_back(back.read_text()))
@@ -1654,10 +1718,6 @@ def patch_nuvio(nuvio):
         '                ${this.getActiveResumeProgress() ? `<button',
         '''                ${globalThis.__NUVIO_PS5__ ? '<button class="series-secondary-btn focusable" data-action="ps5PlayOptions">Play options</button>' : ""}
                 ${this.getActiveResumeProgress() ? `<button''')
-    replace(detail/'metaDetailsScreenMethods-08-render-external-ratings-row.js',
-        '            <div class="card focusable" data-action="toggleLibrary">',
-        '''            ${globalThis.__NUVIO_PS5__ ? '<div class="card focusable" data-action="ps5PlayOptions">Play options</div>' : ""}
-            <div class="card focusable" data-action="toggleLibrary">''')
     replace(detail/'metaDetailsScreenMethods-26-on-key-down.js',
         '      if (action === "playDefault") {',
         '''      if (globalThis.__NUVIO_PS5__ && action === "ps5PlayOptions") {
@@ -1675,8 +1735,8 @@ def patch_nuvio(nuvio):
         'if ((code === 38 || code === 40) && !(activeField && this.textDialog.multiline)) {',
         'if ((code === 38 || code === 40) && (globalThis.__NUVIO_PS5__ || !(activeField && this.textDialog.multiline))) {')
     replace(nuvio/'js/ui/screens/settings/settingsScreenMethods-10-render-playback-section.js',
-        '      registerPlaybackActionsPart02.call(this, model);',
-        '''      registerPlaybackActionsPart02.call(this, model);
+        '      const essentialMarkup = registerPlaybackActionsPart02.call(this, model);',
+        '''      const essentialMarkup = registerPlaybackActionsPart02.call(this, model);
       if (globalThis.__NUVIO_PS5__) {
         this.actionMap.set("playback:ps5-native", () => document.getElementById("__evoClose")?.click());
         this.actionMap.set("playback:ps5-speedtest", () => showPs5Speedtest());
@@ -1689,6 +1749,17 @@ def patch_nuvio(nuvio):
         '''          ${this.renderSectionHeader(SECTION_META.find((item) => item.id === "playback"))}
           ${globalThis.__NUVIO_PS5__ ? this.renderActionRow({ focusKey: "playback:ps5-native", title: "Player settings", subtitle: "Open the native PS5 player settings" }) : ""}
           ${globalThis.__NUVIO_PS5__ ? this.renderActionRow({ focusKey: "playback:ps5-speedtest", title: "Speed test", subtitle: "Test native download speed to TorBox" }) : ""}''')
+    replace(nuvio/'js/ui/screens/settings/settingsScreenPlaybackActions-02.js',
+        '''            ${this.renderSectionHeader({
+              labelKey: "essential_playback_header_title",
+              subtitleKey: "essential_playback_header_subtitle"
+            })}''',
+        '''            ${this.renderSectionHeader({
+              labelKey: "essential_playback_header_title",
+              subtitleKey: "essential_playback_header_subtitle"
+            })}
+            ${globalThis.__NUVIO_PS5__ ? this.renderActionRow({ focusKey: "playback:ps5-native", title: "Player settings", subtitle: "Open the native PS5 player settings" }) : ""}
+            ${globalThis.__NUVIO_PS5__ ? this.renderActionRow({ focusKey: "playback:ps5-speedtest", title: "Speed test", subtitle: "Test native download speed to TorBox" }) : ""}''')
     router=nuvio/'js/ui/navigation/routerMethods-02-complete-route-return-back-guard.js'
     router.write_text(patch_resume_router(router.read_text()))
     # 1.3.11 published a local Nuvio Sync snapshot while the cold pull was still
@@ -1726,13 +1797,13 @@ def patch_nuvio(nuvio):
     # 1.3.11 returned before flushing live playback. A restored progressSession
     # can also carry completedKeys as a plain object after LocalStore JSON.
     replace(nuvio/'js/core/player/playerControllerMethods-20-flush-progress.js',
-        """      if (this.currentPlaybackIsLive === true) {
+        """      if (this.currentPlaybackIsLive === true || this.isLivePlaybackItemType?.() === true) {
         return false;
       }
       const active = context || this.createProgressContext();""",
         "      const active = context || this.createProgressContext();")
     replace(nuvio/'js/core/player/playerControllerMethods-19-pause.js',
-        """      if (this.currentPlaybackIsLive === true) {
+        """      if (this.currentPlaybackIsLive === true || this.isLivePlaybackItemType?.() === true) {
         return false;
       }
       const context = this.createProgressContext();""",
@@ -1748,34 +1819,22 @@ def patch_nuvio(nuvio):
     replace(nuvio/'js/core/player/playerControllerMethods-20-flush-progress.js',
         "        session.completedKeys.add(progressKey);",
         "        completedKeys.add(progressKey);")
-    # A saved PREFERRED_ONLY startup mode must still limit subtitles when the
-    # newer preferred-language flag is off.
-    replace(nuvio/'js/ui/screens/player/playerScreenMethods-68-load-subtitles.js',
-        "        const preferredOnly = Boolean(subtitleSettings.subtitleStyle?.showOnlyPreferredLanguages);",
-        """        const preferredOnly =
-          subtitleSettings.addonSubtitleStartupMode === \"PREFERRED_ONLY\" ||
-          (subtitleSettings.addonSubtitleStartupMode === \"ALL_SUBTITLES\" && subtitleSettings.subtitleStyle?.showOnlyPreferredLanguages);""")
     # Hide a Home catalog only when search is required, not when any extra is.
     replace(nuvio/'js/core/addons/homeCatalogs.js',
         """export function catalogShouldShowOnHome(catalog = {}) {
-  // A required extra (search, genre, ...) makes the catalog unusable as a
-  // parameterless Home row; AIOStreams/AIOMetadata also mark those catalogs
-  // showInHome=false, but not every addon does.
-  if (catalogRequiresExtras(catalog)) {
+  const required = requiredExtraNames(catalog);
+  if (required.has("search")) {
     return false;
   }
-  return catalog?.hasExplicitShowInHome !== true || catalog?.showInHome === true;
+  if (catalog?.hasExplicitShowInHome === true) {
+    return catalog.showInHome === true;
+  }
+  const defaults = catalogRequiredExtraDefaults(catalog);
+  return Array.from(required).every((name) => name in defaults);
 }""",
         """export function catalogShouldShowOnHome(catalog = {}) {
-  const isSearchOnly =
-    Array.isArray(catalog?.extra) &&
-    catalog.extra.some(
-      (entry) =>
-        String(entry?.name || entry || \"\")
-          .trim()
-          .toLowerCase() === \"search\" && Boolean(entry?.isRequired)
-    );
-  if (isSearchOnly) {
+  const required = requiredExtraNames(catalog);
+  if (required.has("search")) {
     return false;
   }
   return catalog?.hasExplicitShowInHome !== true || catalog?.showInHome === true;
@@ -1916,16 +1975,60 @@ def patch_nuvio(nuvio):
         this.continueWatchingHydratedFromSnapshot = Boolean(this.continueWatchingDisplay.length);
       }''')
     replace(nuvio/'js/data/repository/skipIntroRepository.js',
-        '    const response = await fetch(url, {',
-        '''    // IntroDB does not allow the console's loopback browser origin.
-    // Keep its existing mapping/cache and fetch only this service natively.
-    const endpoint = new URL(url);
-    const target = globalThis.__NUVIO_PS5__ && endpoint.origin === "https://api.introdb.app" && endpoint.pathname === "/segments"
-      ? "/evo/skip-metadata" + endpoint.search : url;
-    const response = await fetch(target, {''')
+        '''      const read = hasVidaaRuntime() ? fetchVidaaRead : fetch;
+      const response = await read(url, {
+        method: options.method || "GET",
+        headers: options.headers || undefined,
+        body: options.body || undefined,
+        mode: "cors",
+        cache: "no-store",
+        ...(signal ? { signal } : {})
+      });''',
+        '''      // These skip services do not allow the console's loopback browser origin.
+      // Keep the existing mapping and cache, and fetch only known requests natively.
+      const endpoint = new URL(url);
+      let target = url;
+      let nativeSkip = false;
+      if (globalThis.__NUVIO_PS5__) {
+        if (endpoint.origin === "https://api.introdb.app" && endpoint.pathname === "/segments") {
+          target = "/evo/skip-metadata" + endpoint.search;
+          nativeSkip = true;
+        } else if (endpoint.origin === "https://api.aniskip.com") {
+          const match = endpoint.pathname.match(/^\\/v2\\/skip-times\\/([0-9]+)\\/([0-9]+)$/);
+          if (match) {
+            target = "/evo/skip-metadata?provider=aniskip&mal_id=" + match[1] + "&episode=" + match[2];
+            nativeSkip = true;
+          }
+        } else if (endpoint.origin === "https://api.anime-skip.com" && endpoint.pathname === "/graphql") {
+          const clientId = String((options.headers && options.headers["X-Client-ID"]) || "");
+          const body = String(options.body || "");
+          const shows = body.match(/findShowsByExternalId\\(service: ANILIST, serviceId: \\\\"([0-9]+)\\\\"\\)/);
+          const episodes = body.match(/findEpisodesByShowId\\(showId: \\\\"([0-9a-fA-F-]{36})\\\\"\\)/);
+          if (clientId && shows) {
+            target = "/evo/skip-metadata?provider=animeskip-shows&anilist_id=" + shows[1] + "&client_id=" + encodeURIComponent(clientId);
+            nativeSkip = true;
+          } else if (clientId && episodes) {
+            target = "/evo/skip-metadata?provider=animeskip-episodes&show_id=" + episodes[1] + "&client_id=" + encodeURIComponent(clientId);
+            nativeSkip = true;
+          }
+        }
+      }
+      const read = hasVidaaRuntime() ? fetchVidaaRead : fetch;
+      const response = await read(target, nativeSkip ? {
+        method: "GET",
+        mode: "cors",
+        cache: "no-store",
+        ...(signal ? { signal } : {})
+      } : {
+        method: options.method || "GET",
+        headers: options.headers || undefined,
+        body: options.body || undefined,
+        mode: "cors",
+        cache: "no-store",
+        ...(signal ? { signal } : {})
+      });''')
     app=nuvio/'js/app.js'
-    replace(app, '''const materialIconsStylesheetLoaded = loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.icons);
-void loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.text);''', '''function loadRemoteStylesheetWithRetry(href, onRecovered) {
+    replace(app, 'void loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.text);', '''function loadRemoteStylesheetWithRetry(href, onRecovered) {
   const first = loadRemoteStylesheet(href);
   if (!globalThis.__NUVIO_PS5__ || typeof window === "undefined") {
     return first;
@@ -1974,13 +2077,6 @@ void loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.text);''', '''function loadRem
   return first;
 }
 
-const materialIconsStylesheetLoaded = loadRemoteStylesheetWithRetry(REMOTE_FONT_STYLESHEETS.icons, () => {
-  try {
-    document.fonts?.load?.('24px "Material Icons"', "home")?.then(() => {
-      document.documentElement.classList.add("material-icons-ready");
-    }).catch(() => {});
-  } catch (_) {}
-});
 void loadRemoteStylesheetWithRetry(REMOTE_FONT_STYLESHEETS.text);''')
     replace(app, 'let hasSelectedProfileThisSession = false;',
         'let hasSelectedProfileThisSession = false;\n' +
@@ -2077,11 +2173,12 @@ import { normalizeNextEpisodeThresholdMode, normalizeThresholdMinutesBeforeEnd,
   if (globalThis.__NUVIO_PS5__ && !canResumePs5Playback()) {
     await ProfileSyncService.pull();
   }''')
-    replace(app, '          ProfileManager.isRememberLastProfileEnabled() &&\n          ProfileManager.hasEverSelectedProfile()',
-        '          canResumePs5Playback() || (\n'
-        '            ProfileManager.isRememberLastProfileEnabled() &&\n'
-        '            ProfileManager.hasEverSelectedProfile()\n'
-        '          )')
+    replace(app, '    ProfileManager.isRememberLastProfileEnabled() &&\n    ProfileManager.hasEverSelectedProfile() &&\n    !activeProfileHasPin',
+        '    canResumePs5Playback() || (\n'
+        '      ProfileManager.isRememberLastProfileEnabled() &&\n'
+        '      ProfileManager.hasEverSelectedProfile() &&\n'
+        '      !activeProfileHasPin\n'
+        '    )')
     experience=nuvio/'js/core/profile/experienceModeRouting.js'
     replace(experience, 'export function resolveExperienceRoute(profileId) {',
         '''import { AuthManager } from "../auth/authManager.js";
@@ -2569,41 +2666,132 @@ void OsdScreen::draw_top(DrawList &list, const Context &ctx) const''')
 
 
 def patch_skip_metadata_proxy(source):
-    """Fetch only validated IntroDB metadata, never an arbitrary client URL."""
+    """Fetch only validated skip metadata, never an arbitrary client URL."""
     anchor = 'static void serve_evo(int fd, const char *path)'
     if source.count(anchor) != 1 or source.count('#include "evo_webui.h"') != 1:
         raise RuntimeError('Pinned skip metadata anchors changed')
     source = source.replace('#include "evo_webui.h"', '#include "evo_webui.h"\n#include "evo_net.h"')
-    source = source.replace(anchor, r'''static void serve_skip_metadata(int fd, const char *path)
+    source = source.replace(anchor, r'''static int skip_digits(const char *value)
 {
-    char imdb[32], season[16], episode[16], movie[16], url[256];
-    query_param(path, "imdb_id", imdb, sizeof imdb);
-    query_param(path, "season", season, sizeof season);
-    query_param(path, "episode", episode, sizeof episode);
-    query_param(path, "is_movie", movie, sizeof movie);
-    int valid_id = !strncmp(imdb, "tt", 2) && imdb[2] &&
-        strspn(imdb + 2, "0123456789") == strlen(imdb + 2);
-    int series = season[0] && episode[0] &&
-        strspn(season, "0123456789") == strlen(season) &&
-        strspn(episode, "0123456789") == strlen(episode);
-    if (!valid_id || (strcmp(movie, "true") && (movie[0] || !series))) {
-        respond(fd, "400 Bad Request", "application/json", "{}", 2);
-        return;
+    size_t n = strlen(value);
+    return n > 0 && n <= 16 && strspn(value, "0123456789") == n;
+}
+
+static int skip_token(const char *value)
+{
+    size_t i, n = strlen(value);
+    if (!n || n > 128) return 0;
+    for (i = 0; i < n; i++) {
+        char c = value[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'))
+            return 0;
     }
-    if (!strcmp(movie, "true"))
-        snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&is_movie=true", imdb);
-    else
-        snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&season=%s&episode=%s", imdb, season, episode);
-    char *body = NULL;
-    size_t length = 0;
-    int status = 0;
-    int rc = evo_net_http_get_sync(url, NULL, 0, &body, &length, &status);
+    return 1;
+}
+
+static int skip_uuid(const char *value)
+{
+    size_t i;
+    if (strlen(value) != 36) return 0;
+    for (i = 0; i < 36; i++) {
+        char c = value[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return 0;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void serve_skip_body(int fd, int rc, int status, char *body, size_t length, size_t limit)
+{
     tlog("skip metadata: rc=%d status=%d bytes=%zu", rc, status, length);
-    if (!rc && status == 200 && body && length <= 32768)
+    if (!rc && status == 200 && body && length <= limit)
         respond(fd, "200 OK", "application/json", body, length);
     else
         respond(fd, "502 Bad Gateway", "application/json", "{}", 2);
     free(body);
+}
+
+static void serve_skip_metadata(int fd, const char *path)
+{
+    char provider[32], imdb[32], season[16], episode[16], movie[16];
+    char mal[32], anilist[32], show[40], client[160], url[320], payload[192], client_header[192];
+    const char *headers[2];
+    char *body = NULL;
+    size_t length = 0;
+    int status = 0;
+    int rc;
+    query_param(path, "provider", provider, sizeof provider);
+    if (!provider[0] || !strcmp(provider, "introdb")) {
+        query_param(path, "imdb_id", imdb, sizeof imdb);
+        query_param(path, "season", season, sizeof season);
+        query_param(path, "episode", episode, sizeof episode);
+        query_param(path, "is_movie", movie, sizeof movie);
+        int valid_id = !strncmp(imdb, "tt", 2) && imdb[2] &&
+            strspn(imdb + 2, "0123456789") == strlen(imdb + 2);
+        int series = season[0] && episode[0] && skip_digits(season) && skip_digits(episode);
+        if (!valid_id || (strcmp(movie, "true") && (movie[0] || !series))) {
+            respond(fd, "400 Bad Request", "application/json", "{}", 2);
+            return;
+        }
+        if (!strcmp(movie, "true"))
+            snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&is_movie=true", imdb);
+        else
+            snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&season=%s&episode=%s", imdb, season, episode);
+        rc = evo_net_http_get_sync(url, NULL, 0, &body, &length, &status);
+        serve_skip_body(fd, rc, status, body, length, 32768);
+        return;
+    }
+    if (!strcmp(provider, "aniskip")) {
+        query_param(path, "mal_id", mal, sizeof mal);
+        query_param(path, "episode", episode, sizeof episode);
+        if (!skip_digits(mal) || !skip_digits(episode)) {
+            respond(fd, "400 Bad Request", "application/json", "{}", 2);
+            return;
+        }
+        snprintf(url, sizeof url,
+                 "https://api.aniskip.com/v2/skip-times/%s/%s?types[]=op&types[]=ed&types[]=recap&types[]=mixed-op&types[]=mixed-ed&episodeLength=0",
+                 mal, episode);
+        rc = evo_net_http_get_sync(url, NULL, 0, &body, &length, &status);
+        serve_skip_body(fd, rc, status, body, length, 32768);
+        return;
+    }
+    if (!strcmp(provider, "animeskip-shows") || !strcmp(provider, "animeskip-episodes")) {
+        query_param(path, "client_id", client, sizeof client);
+        if (!skip_token(client)) {
+            respond(fd, "400 Bad Request", "application/json", "{}", 2);
+            return;
+        }
+        if (!strcmp(provider, "animeskip-shows")) {
+            query_param(path, "anilist_id", anilist, sizeof anilist);
+            if (!skip_digits(anilist)) {
+                respond(fd, "400 Bad Request", "application/json", "{}", 2);
+                return;
+            }
+            snprintf(payload, sizeof payload,
+                     "{\"query\":\"{ findShowsByExternalId(service: ANILIST, serviceId: \\\"%s\\\") { id } }\"}",
+                     anilist);
+        } else {
+            query_param(path, "show_id", show, sizeof show);
+            if (!skip_uuid(show)) {
+                respond(fd, "400 Bad Request", "application/json", "{}", 2);
+                return;
+            }
+            snprintf(payload, sizeof payload,
+                     "{\"query\":\"{ findEpisodesByShowId(showId: \\\"%s\\\") { season number baseDuration timestamps { at type { name } } } }\"}",
+                     show);
+        }
+        snprintf(client_header, sizeof client_header, "X-Client-ID: %s", client);
+        headers[0] = "Content-Type: application/json";
+        headers[1] = client_header;
+        rc = evo_net_http_post_sync("https://api.anime-skip.com/graphql", payload, headers, 2, &body, &length, &status);
+        serve_skip_body(fd, rc, status, body, length, 262144);
+        return;
+    }
+    respond(fd, "400 Bad Request", "application/json", "{}", 2);
 }
 
 ''' + anchor)

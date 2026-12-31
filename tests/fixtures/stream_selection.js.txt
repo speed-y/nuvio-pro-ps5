@@ -1,4 +1,4 @@
-// Pinned NuvioTVSmart f29dda32: focus restoration and completion excerpts.
+// Pinned NuvioTVSmart d5151b78: focus restoration and completion excerpts.
 function renderSelection() {
       const previousVirtualModel = this.streamVirtualized ? this.streamVirtualModel : null;
       const previousFocusedIndex = Number(this.focusState?.row);

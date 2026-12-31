@@ -1558,9 +1558,11 @@ def patch_index(html):
     """
     if html.count('<head>') != 1 or html.count('</head>') != 1:
         raise RuntimeError('Pinned UI index head anchors changed')
+    if html.count('<title>Nuvio</title>') != 1:
+        raise RuntimeError('Pinned UI index title changed')
     if 'ps5-input.js' in html:
         raise RuntimeError('UI index already carries the PS5 bridge')
-    html = html.replace('<title>Nuvio TV</title>', '<title>Nuvio Pro</title>')
+    html = html.replace('<title>Nuvio</title>', '<title>Nuvio Pro</title>')
     html = html.replace('<head>',
                         '<head>\n    <style>html,body{background-color:#000;margin:0}'
                         'html,body,body *{cursor:none!important}'

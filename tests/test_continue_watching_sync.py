@@ -177,10 +177,15 @@ function createEnv() {
         pickInitialHero() {
           return this.continueWatching[0] || null;
         },
+        container: {},
+        homeLoadToken: 1,
+        folderLoadToken: 1,
+        render() {},
         ...m06,
         ...m08,
         ...m09
       };
+      globalThis.__testHomeScreen = screen;
       return screen;
     }
 
@@ -238,7 +243,7 @@ if (mode === "baseline") {
   };
   const screen = s1.makeHomeScreen([item]);
   screen.watchedItems = await s1.watchedItemsRepository.getAll(2000);
-  await screen.markContinueWatchingItemWatched(item);
+  await screen.toggleContinueWatchingWatched(item);
   const pushRpcs = env.cloud.rpcCalls.filter(
     (c) => c.name === "sync_push_watched_items" || c.name === "sync_push_watch_progress"
   );
@@ -403,6 +408,67 @@ if (mode === "baseline") {
   assert.equal(await s2.watchedItemsRepository.isWatched("ttMovie"), true);
 }
 
+// 4. Hold-menu mark watched on an already-watched item uses the polished path.
+{
+  const env = createEnv();
+  env.seedProfileTables(1, {
+    watched: [
+      { content_id: "ttShow", content_type: "series", title: "Show", season: 1, episode: 2, watched_at: 1000 }
+    ],
+    progress: [
+      {
+        content_id: "ttShow",
+        content_type: "series",
+        video_id: "ttShow:1:2",
+        season: 1,
+        episode: 2,
+        position: 900000,
+        duration: 2700000,
+        last_watched: 2000,
+        progress_key: "ttShow_s1e2"
+      }
+    ]
+  });
+  const s1 = await env.bootSession({ perfConstrained: true });
+  await s1.startupPull();
+  const item = {
+    contentId: "ttShow",
+    contentType: "series",
+    type: "series",
+    videoId: "ttShow:1:2",
+    season: 1,
+    episode: 2,
+    positionMs: 900000,
+    durationMs: 2700000,
+    title: "Show"
+  };
+  const screen = s1.makeHomeScreen([item]);
+  screen.watchedItems = await s1.watchedItemsRepository.getAll(2000);
+  screen.watchedTitleIds = s1.buildWatchedTitleIdSet(screen.watchedItems);
+  screen.allProgress = await s1.watchProgressRepository.getAll(1);
+  assert.equal(screen.isContinueWatchingItemWatched(item), true);
+  screen.continueWatchingMenu = {
+    contentId: item.contentId,
+    videoId: item.videoId,
+    index: 0,
+    optionIndex: 0,
+    item
+  };
+  const options = screen.getContinueWatchingMenuOptions();
+  const markIndex = options.findIndex((option) => option.action === "markWatched");
+  assert.notEqual(markIndex, -1, "hold menu must offer mark watched");
+  screen.continueWatchingMenu.optionIndex = markIndex;
+  const ok = await screen.activateContinueWatchingMenuOption();
+  assert.equal(ok, true);
+  const remote = env.cloud.watchProgress.get("1::ttShow_s1e2");
+  assert.ok(remote, "already-watched hold menu must push completed progress");
+  assert.equal(remote.position, 2700000);
+  assert.equal(remote.duration, 2700000);
+  assert.notEqual(remote.position, 100);
+  assert.equal(env.cloud.watchedItems.has("1::ttShow::1::2"), true);
+  assert.equal(env.cloud.rpcCalls.some((call) => call.name === "sync_push_watch_progress"), true);
+}
+
 // 3. Next Up item without stored progress + alias ID progress match create/complete
 // >= 60000ms syncable progress and push to Supabase.
 {
@@ -478,7 +544,26 @@ def _stage_frontend_tree(root_dir, apply_patch):
         tf.extractall(root_dir, filter="data")
     nv = Path(root_dir) / pin["directory"]
     if apply_patch:
-        watch_sync.patch_frontend(nv)
+        polish.patch_nuvio(nv)
+    # 1.10.1 packs profile envelopes with pako. The host test keeps that
+    # module local so the staged tree does not need a full npm install.
+    pako = nv / "node_modules" / "pako"
+    pako.mkdir(parents=True)
+    (pako / "package.json").write_text(
+        '{"name":"pako","type":"module","exports":"./index.js"}\n'
+    )
+    (pako / "index.js").write_text(
+        'import { deflateSync, inflateSync } from "node:zlib";\n'
+        "export function deflate(input) {\n"
+        '  const bytes = typeof input === "string" ? Buffer.from(input) : Buffer.from(input);\n'
+        "  return deflateSync(bytes);\n"
+        "}\n"
+        "export function inflate(input, options) {\n"
+        "  const bytes = inflateSync(Buffer.from(input));\n"
+        '  return options?.to === "string" ? bytes.toString("utf8") : bytes;\n'
+        "}\n"
+        "export default { deflate, inflate };\n"
+    )
 
     # Replace only external IO, network, auth and UI context boundaries.
     (nv / "js/core/storage/localStore.js").write_text(
@@ -525,7 +610,13 @@ def _stage_frontend_tree(root_dir, apply_patch):
     (nv / "js/i18n/index.js").write_text(
         "export const I18n = { t(k, _vars, fallback) { return fallback || k; } };\n"
     )
-    (nv / "js/ui/navigation/routerState.js").write_text("export const Router = { current: 'home', navigate() {} };\n")
+    (nv / "js/ui/navigation/routerState.js").write_text(
+        "export const Router = {\n"
+        "  current: 'home',\n"
+        "  navigate() {},\n"
+        "  getCurrentScreen() { return globalThis.__testHomeScreen || null; }\n"
+        "};\n"
+    )
     (nv / "js/ui/navigation/screen.js").write_text("export const ScreenUtils = {};\n")
     (nv / "js/ui/screens/home/homeScreenContext.js").write_text(
         'export { Router } from "../../navigation/routerState.js";\n'
@@ -539,6 +630,9 @@ def _stage_frontend_tree(root_dir, apply_patch):
         'export { buildWatchedTitleIdSet, isTitleItemWatched } from "../../components/watchedTitleBadge.js";\n'
         'export { isSeriesTypeForContinueWatching } from "./homeScreenHelpers-06-resolve-trailer-source.js";\n'
         'export { normalizeContinueWatchingItem, isCloudContinueWatchingItem } from "./homeScreenHelpers-09-normalize-continue-watching-item.js";\n'
+        'export function t(key, _vars, fallback) { return fallback || key; }\n'
+        'export const PlayerSettingsStore = { get() { return {}; } };\n'
+        'export function isAutoPlayEffectivelyEnabled() { return false; }\n'
     )
     return nv
 
@@ -571,6 +665,9 @@ class ContinueWatchingSyncTests(unittest.TestCase):
             self.assertIn("toOptionalContinueWatchingInt", (
                 nv / "js/ui/screens/home/homeScreenHelpers-09-normalize-continue-watching-item.js"
             ).read_text())
+            menu = (nv / "js/ui/screens/home/homeScreenMethods-09-toggle-continue-watching-watched.js").read_text()
+            self.assertNotIn("positionMs: 100", menu)
+            self.assertIn("Failed to save completed watch progress for already-watched item", menu)
 
     def test_continue_watching_mark_watched_syncs_and_survives_reopen(self):
         node = shutil.which("node")

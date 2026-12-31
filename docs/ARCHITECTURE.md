@@ -56,9 +56,12 @@ The old upstream identity is `PPSA99997`. Historical evidence retains that ident
 patches show changes to upstream files. The adapters also copy the loading
 artwork and the RML assets. The patches alone do not perform the full build.
 
-The browser UI uses Nuvio TV 1.5.6. EVO remains pinned to v0.13.5 with the existing native patches.
-Upstream now supplies nullable collection-rating normalization, manual source selection, series-wide stream preference lookup and eager stream-list focus retention.
-Upstream also removed duplicate onboarding key listeners and checks subtitle addon prefixes against resolved canonical IDs.
+The browser UI uses Nuvio TV 1.10.1. EVO remains pinned to v0.13.5 with the existing native patches.
+Upstream 1.10.1 names the page Nuvio and bundles Material Icons with the UI.
+Playback settings include a shorter Essential page. The PS5 adapter adds Player settings and Speed test on both playback pages.
+Home can show a catalog when every required extra has a default. The PS5 adapter still hides only catalogs that require search.
+Skip lookup queries IntroDB, AniSkip and Anime-Skip. The PS5 proxy fetches only those validated requests.
+Upstream can pack profile envelopes before it stores them. Unpacked values from earlier builds remain readable.
 PS5 adapters retain initial row-0 stream focus, skip browser OpenSubtitles range probes and defer preference writes until native playback succeeds.
 The adapters disable the stream-link cache on PS5. Stream reuse still matches fresh addon results instead of storing signed URLs or headers.
 Layout Back returns to experience selection on PS5.
@@ -114,7 +117,7 @@ Detail Back pops an existing Search history entry instead of leaving a duplicate
 There is no typing timeout or one-shot limit. Search without a history predecessor sends Back to Home after dismissing actions.
 The keyboard passes host browser checks. Actual PS5 key mapping, IME suppression and repeated entry remain pending console validation.
 The adapter leaves undocumented browser IME pointers and control bits unchanged.
-Search uses local SVGs for Discover, empty-state search and recent-history removal, without a remote icon font.
+Search uses the bundled Material Icons font for Discover, empty-state search and recent-history removal.
 The controller menu remains an item-action fallback containing Player settings and Display diagnostics.
 Display diagnostics reads the CSS viewport, pixel ratio, screen dimensions and visual viewport without changing settings or writing logs.
 Viewport multiplied by DPR is an estimate, not proof of the internal browser surface or HDMI output resolution.
@@ -185,7 +188,7 @@ Storage failures or a damaged latest slot can require an older position. Console
 With an active Trakt account, return sync sends one Trakt stop scrobble from the reported position.
 This bridge does not implement live mid-playback Trakt or Simkl scrobbling.
 
-Before native handoff, Nuvio uses its existing IntroDB repository and playback identity to fetch intro, recap and credits intervals.
+Before native handoff, Nuvio uses its skip repository and playback identity to fetch intro, recap and credits intervals.
 Lookup respects the active profile's Skip Intro setting and has a four-second deadline.
 Failure or missing data starts playback without prompts. A changed route, selection or profile cancels the stale handoff.
 Only bounded timestamp records enter EVO. No metadata lookup runs during native playback.
@@ -496,6 +499,8 @@ The four-second discovery limit can still exclude slower responses.
 ## In-app self-update
 
 When the update check finds a newer `speed-y/nuvio-pro-ps5` release with a SHA-256 digest on `PPSA99996.zip`, the update prompt offers an Install button on PS5.
+The update check compares release tags with SemVer order.
+A stable tag is newer than the same version with a prerelease suffix.
 `scripts/ps5-self-update.c` sends `/app0/self-updater.elf` to the loopback ELF loader on port 9021 and keeps that connection open.
 A size-bounded loader starts the helper and leaves the same connection as standard input and output.
 The helper writes `PSU1-LOADER` and then speaks the `PSU1` stream on that connection.

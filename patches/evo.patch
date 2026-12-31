@@ -3965,7 +3965,7 @@
 -  "contentId": "UP9000-PPSA99039_00-EVOPLAYER0000000",
 -  "contentVersion": "01.013.050",
 +  "contentId": "UP9000-PPSA99996_00-NUVIOPS500000000",
-+  "contentVersion": "01.000.018",
++  "contentVersion": "01.000.020",
    "downloadDataSize": 256,
    "gameIntent": {
      "permittedIntents": [
@@ -4557,7 +4557,7 @@
  "setInterval(addClose,2000);"
  "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',addClose);else addClose();"
  "})();";
-@@ -785,17 +850,1931 @@
+@@ -785,17 +850,2022 @@
          snprintf(out, cap, "%s", in);
  }
  
@@ -4745,36 +4745,127 @@
 +    }
 +}
 +
-+static void serve_skip_metadata(int fd, const char *path)
++static int skip_digits(const char *value)
 +{
-+    char imdb[32], season[16], episode[16], movie[16], url[256];
-+    query_param(path, "imdb_id", imdb, sizeof imdb);
-+    query_param(path, "season", season, sizeof season);
-+    query_param(path, "episode", episode, sizeof episode);
-+    query_param(path, "is_movie", movie, sizeof movie);
-+    int valid_id = !strncmp(imdb, "tt", 2) && imdb[2] &&
-+        strspn(imdb + 2, "0123456789") == strlen(imdb + 2);
-+    int series = season[0] && episode[0] &&
-+        strspn(season, "0123456789") == strlen(season) &&
-+        strspn(episode, "0123456789") == strlen(episode);
-+    if (!valid_id || (strcmp(movie, "true") && (movie[0] || !series))) {
-+        respond(fd, "400 Bad Request", "application/json", "{}", 2);
-+        return;
++    size_t n = strlen(value);
++    return n > 0 && n <= 16 && strspn(value, "0123456789") == n;
++}
++
++static int skip_token(const char *value)
++{
++    size_t i, n = strlen(value);
++    if (!n || n > 128) return 0;
++    for (i = 0; i < n; i++) {
++        char c = value[i];
++        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
++              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'))
++            return 0;
 +    }
-+    if (!strcmp(movie, "true"))
-+        snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&is_movie=true", imdb);
-+    else
-+        snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&season=%s&episode=%s", imdb, season, episode);
-+    char *body = NULL;
-+    size_t length = 0;
-+    int status = 0;
-+    int rc = evo_net_http_get_sync(url, NULL, 0, &body, &length, &status);
++    return 1;
++}
++
++static int skip_uuid(const char *value)
++{
++    size_t i;
++    if (strlen(value) != 36) return 0;
++    for (i = 0; i < 36; i++) {
++        char c = value[i];
++        if (i == 8 || i == 13 || i == 18 || i == 23) {
++            if (c != '-') return 0;
++        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
++            return 0;
++        }
++    }
++    return 1;
++}
++
++static void serve_skip_body(int fd, int rc, int status, char *body, size_t length, size_t limit)
++{
 +    tlog("skip metadata: rc=%d status=%d bytes=%zu", rc, status, length);
-+    if (!rc && status == 200 && body && length <= 32768)
++    if (!rc && status == 200 && body && length <= limit)
 +        respond(fd, "200 OK", "application/json", body, length);
 +    else
 +        respond(fd, "502 Bad Gateway", "application/json", "{}", 2);
 +    free(body);
++}
++
++static void serve_skip_metadata(int fd, const char *path)
++{
++    char provider[32], imdb[32], season[16], episode[16], movie[16];
++    char mal[32], anilist[32], show[40], client[160], url[320], payload[192], client_header[192];
++    const char *headers[2];
++    char *body = NULL;
++    size_t length = 0;
++    int status = 0;
++    int rc;
++    query_param(path, "provider", provider, sizeof provider);
++    if (!provider[0] || !strcmp(provider, "introdb")) {
++        query_param(path, "imdb_id", imdb, sizeof imdb);
++        query_param(path, "season", season, sizeof season);
++        query_param(path, "episode", episode, sizeof episode);
++        query_param(path, "is_movie", movie, sizeof movie);
++        int valid_id = !strncmp(imdb, "tt", 2) && imdb[2] &&
++            strspn(imdb + 2, "0123456789") == strlen(imdb + 2);
++        int series = season[0] && episode[0] && skip_digits(season) && skip_digits(episode);
++        if (!valid_id || (strcmp(movie, "true") && (movie[0] || !series))) {
++            respond(fd, "400 Bad Request", "application/json", "{}", 2);
++            return;
++        }
++        if (!strcmp(movie, "true"))
++            snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&is_movie=true", imdb);
++        else
++            snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&season=%s&episode=%s", imdb, season, episode);
++        rc = evo_net_http_get_sync(url, NULL, 0, &body, &length, &status);
++        serve_skip_body(fd, rc, status, body, length, 32768);
++        return;
++    }
++    if (!strcmp(provider, "aniskip")) {
++        query_param(path, "mal_id", mal, sizeof mal);
++        query_param(path, "episode", episode, sizeof episode);
++        if (!skip_digits(mal) || !skip_digits(episode)) {
++            respond(fd, "400 Bad Request", "application/json", "{}", 2);
++            return;
++        }
++        snprintf(url, sizeof url,
++                 "https://api.aniskip.com/v2/skip-times/%s/%s?types[]=op&types[]=ed&types[]=recap&types[]=mixed-op&types[]=mixed-ed&episodeLength=0",
++                 mal, episode);
++        rc = evo_net_http_get_sync(url, NULL, 0, &body, &length, &status);
++        serve_skip_body(fd, rc, status, body, length, 32768);
++        return;
++    }
++    if (!strcmp(provider, "animeskip-shows") || !strcmp(provider, "animeskip-episodes")) {
++        query_param(path, "client_id", client, sizeof client);
++        if (!skip_token(client)) {
++            respond(fd, "400 Bad Request", "application/json", "{}", 2);
++            return;
++        }
++        if (!strcmp(provider, "animeskip-shows")) {
++            query_param(path, "anilist_id", anilist, sizeof anilist);
++            if (!skip_digits(anilist)) {
++                respond(fd, "400 Bad Request", "application/json", "{}", 2);
++                return;
++            }
++            snprintf(payload, sizeof payload,
++                     "{\"query\":\"{ findShowsByExternalId(service: ANILIST, serviceId: \\\"%s\\\") { id } }\"}",
++                     anilist);
++        } else {
++            query_param(path, "show_id", show, sizeof show);
++            if (!skip_uuid(show)) {
++                respond(fd, "400 Bad Request", "application/json", "{}", 2);
++                return;
++            }
++            snprintf(payload, sizeof payload,
++                     "{\"query\":\"{ findEpisodesByShowId(showId: \\\"%s\\\") { season number baseDuration timestamps { at type { name } } } }\"}",
++                     show);
++        }
++        snprintf(client_header, sizeof client_header, "X-Client-ID: %s", client);
++        headers[0] = "Content-Type: application/json";
++        headers[1] = client_header;
++        rc = evo_net_http_post_sync("https://api.anime-skip.com/graphql", payload, headers, 2, &body, &length, &status);
++        serve_skip_body(fd, rc, status, body, length, 262144);
++        return;
++    }
++    respond(fd, "400 Bad Request", "application/json", "{}", 2);
 +}
 +
 +/* Included in evo_webui.c. Pending handoffs are copied under s_mx, then owned
@@ -6489,7 +6580,7 @@
          pthread_mutex_unlock(&s_mx);
          respond(fd, "204 No Content", "text/plain", "", 0);
      } else if (!strncmp(path, "/evo/log", 8)) {
-@@ -810,6 +2789,12 @@
+@@ -810,6 +2880,12 @@
          query_param(path, "url", raw, sizeof raw);
          query_param(path, "title", title, sizeof title);
          query_param(path, "return", ret, sizeof ret);
@@ -6502,7 +6593,7 @@
          to_upstream(raw, url, sizeof url);
          tlog("handoff: title='%s'", title);
          tlog("handoff: url=%.200s", url);
-@@ -818,6 +2803,14 @@
+@@ -818,6 +2894,14 @@
          snprintf(s_h_url, sizeof s_h_url, "%s", url);
          snprintf(s_h_title, sizeof s_h_title, "%s", title);
          snprintf(s_h_return, sizeof s_h_return, "%s", ret);
@@ -6517,7 +6608,7 @@
          s_handoff_ready = url[0] != 0;
          pthread_mutex_unlock(&s_mx);
          static const char body[] =
-@@ -829,20 +2822,87 @@
+@@ -829,20 +2913,87 @@
      }
  }
  
@@ -6611,7 +6702,7 @@
  
      if (!strcmp(method, "POST")) {
          char cl[32];
-@@ -858,52 +2918,51 @@
+@@ -858,52 +3009,51 @@
          memcpy(b, req + hl, have);
          while (have < (size_t)n) {
              ssize_t r = recv(fd, b + have, (size_t)n - have, 0);
@@ -6692,7 +6783,7 @@
      }
      free(b);
  }
-@@ -1209,13 +3268,31 @@
+@@ -1209,13 +3359,31 @@
      if (req && read_head(fd, req, cap, &got, &hl) == 0) {
          char method[16] = "", path[4096] = "";
          sscanf(req, "%15s %4095s", method, path);
@@ -6726,7 +6817,7 @@
              proxy_request(fd, req, got, hl, method, path);
      }
      free(req);
-@@ -1223,16 +3300,45 @@
+@@ -1223,16 +3391,45 @@
      return NULL;
  }
  
@@ -6774,7 +6865,7 @@
              break;
          }
          pthread_t t;
-@@ -1249,9 +3355,22 @@
+@@ -1249,9 +3446,22 @@
  
  static void server_start(void)
  {
@@ -6798,7 +6889,7 @@
      int one = 1;
      setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
      struct sockaddr_in a;
-@@ -1259,41 +3378,74 @@
+@@ -1259,41 +3469,74 @@
      a.sin_family = AF_INET;
      a.sin_port = htons((uint16_t)s_port);
      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -6894,7 +6985,7 @@
      LOG("server: stopped");
  }
  
-@@ -1304,10 +3456,11 @@
+@@ -1304,10 +3547,11 @@
      int uid = pick_user();
      if (ensure_initialized() != 0) {
          LOG("NO-GO at Initialize");
@@ -6907,7 +6998,7 @@
      evo_mkdir(evo_data_path("webui"));
      char leaf[200];
      snprintf(leaf, sizeof leaf, "webui/%s_%d.json", s_up.enabled ? s_up.host : "local",
-@@ -1315,9 +3468,32 @@
+@@ -1315,9 +3559,32 @@
      pthread_mutex_lock(&s_store_mx);
      snprintf(s_store_path, sizeof s_store_path, "%s", evo_data_path(leaf));
      pthread_mutex_unlock(&s_store_mx);
@@ -6940,7 +7031,7 @@
      s_entry_failed = 0;
      s_handoff_ready = 0;
      pthread_mutex_unlock(&s_mx);
-@@ -1342,10 +3518,16 @@
+@@ -1342,10 +3609,16 @@
          s_param.header_y     = L->y;
          LOG("layout %s", L->name);
      }
@@ -6957,7 +7048,7 @@
          if (s_cycle && s_layout + 1 < LAYOUT_COUNT) {
              s_layout++;
              s_state = P_WAIT;
-@@ -1356,6 +3538,8 @@
+@@ -1356,6 +3629,8 @@
          s_state = P_OFF;
          return;
      }
@@ -6966,7 +7057,7 @@
      s_state = P_RUN;
      s_frames = 0;
      s_last_status = -1;
-@@ -1452,6 +3636,8 @@
+@@ -1452,6 +3727,8 @@
  {
      snprintf(s_error, sizeof s_error, "%s", msg);
      s_error_pending = 1;
@@ -6975,7 +7066,7 @@
  }
  
  int evo_webui_take_error(char *buf, size_t cap)
-@@ -1474,6 +3660,11 @@
+@@ -1474,6 +3751,11 @@
      snprintf(s_hook_profile, sizeof s_hook_profile, "%s", hook_profile ? hook_profile : "");
      if (s_preload_rc < 0) {
          LOG("open refused: the dialog module never loaded (0x%08x)", (unsigned)s_preload_rc);
@@ -6987,7 +7078,7 @@
          return -2;
      }
      memset(&s_up, 0, sizeof s_up);
-@@ -1505,7 +3696,9 @@
+@@ -1505,7 +3787,9 @@
          s_hook_profile[0] ? s_hook_profile : "media-server");
      s_error_pending = 0;
      s_check_rc = 0;
@@ -6998,7 +7089,7 @@
          s_check_rc = 1;                  /* nothing to reach: the page is in the app */
      } else {
          pthread_t t;
-@@ -1521,17 +3714,50 @@
+@@ -1521,17 +3805,50 @@
      return 0;
  }
  
@@ -7052,7 +7143,7 @@
      if (s_state != P_PLAYING) return;
      LOG("playback %s - reopening %s", played ? "ended" : "failed to start", s_reopen_url);
      s_state = P_WAIT;
-@@ -1558,6 +3784,20 @@
+@@ -1558,6 +3875,20 @@
      if (s_state == P_OFF) return;
  
      tlog_drain();
@@ -7073,7 +7164,7 @@
  
      switch (s_state) {
      case P_OFF:
-@@ -1601,6 +3841,12 @@
+@@ -1601,6 +3932,12 @@
              s_handoff_ready = 0;
              snprintf(s_play_url, sizeof s_play_url, "%s", s_h_url);
              snprintf(s_play_title, sizeof s_play_title, "%s", s_h_title);
@@ -7086,7 +7177,7 @@
              if (s_h_return[0])
                  snprintf(s_reopen_url, sizeof s_reopen_url, "%s", s_h_return);
          }
-@@ -1654,3 +3900,64 @@
+@@ -1654,3 +3991,64 @@
  #else
  typedef int evo_webui_not_built; /* keep the TU non-empty */
  #endif /* EVO_APP_MODULE */

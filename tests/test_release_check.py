@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import polish
 
-FIXTURE = ROOT / 'tests/fixtures/nuvio-1.5.6'
+FIXTURE = ROOT / 'tests/fixtures/nuvio-1.10.1'
 
 
 class ReleaseCheckTests(unittest.TestCase):
@@ -22,13 +22,23 @@ class ReleaseCheckTests(unittest.TestCase):
             service = (tree / 'js/core/update/appUpdateService.js').read_text()
             prompt = (tree / 'js/ui/components/appUpdatePrompt.js').read_text()
             self.assertIn('speed-y/nuvio-pro-ps5/releases?per_page=30', service)
-            self.assertNotIn('NuvioMedia/NuvioTVSmart', service)
+            self.assertNotIn('NuvioMedia', service)
+            self.assertNotIn('NuvioTVSmart', service)
+            self.assertIn("Download the newer Nuvio Pro package from this project's GitHub releases.", prompt)
             self.assertNotIn('Nuvio TV Installer', prompt)
+            self.assertIn('export function normalizeAppVersion', service)
             self.assertIn('Download package', prompt)
             self.assertIn('Open release', prompt)
+            self.assertIn('resolvePs5Installer', prompt)
             probe = tree / 'probe.mjs'
             probe.write_text(r'''
-import { chooseNewestRelease, parseLatestRelease } from "./js/core/update/appUpdateService.js";
+import { chooseNewestRelease, parseLatestRelease, isRemoteAppVersionNewer } from "./js/core/update/appUpdateService.js";
+if (!isRemoteAppVersionNewer("0.4.0", "0.4.0-beta.1")) throw new Error("stable release must beat the same beta");
+if (isRemoteAppVersionNewer("0.4.0-beta.1", "0.4.0")) throw new Error("beta must not beat the same stable release");
+if (!isRemoteAppVersionNewer("0.4.0-beta.2", "0.4.0-beta.1")) throw new Error("later beta must win");
+if (!isRemoteAppVersionNewer("0.4.0-beta.1", "0.3.0-alpha.3")) throw new Error("beta must beat the previous alpha");
+if (isRemoteAppVersionNewer("0.3.0-alpha.3", "0.4.0-beta.1")) throw new Error("older alpha must not prompt");
+if (!isRemoteAppVersionNewer("0.4.0-beta.1", "0.4.0-alpha.9")) throw new Error("beta must beat alpha of the same core");
 const releases = [
   { draft: true, tag_name: "v0.2.0-alpha.9", html_url: "https://example.invalid/draft" },
   { draft: false, prerelease: true, tag_name: "pr-14-4a7e83101ad4", html_url: "https://example.invalid/pr" },

@@ -16,6 +16,24 @@ from scripts import subtitle_handoff
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def polished_loader():
+    import polish
+    pin = next(p for p in json.loads((ROOT / 'deps.lock').read_text())['artifacts']
+               if p['id'] == 'nuvio-tv-source')
+    archive = Path(os.environ.get('NUVIO_CACHE_DIR', ROOT / '.cache')) / pin['cache_file']
+    if not archive.exists():
+        raise unittest.SkipTest('Pinned Nuvio archive not cached; no network fetch')
+    with archive.open('rb') as handle:
+        if hashlib.file_digest(handle, 'sha256').hexdigest() != pin['sha256']:
+            raise RuntimeError('Cached Nuvio archive checksum mismatch')
+    with tempfile.TemporaryDirectory() as directory:
+        with tarfile.open(archive) as handle:
+            handle.extractall(directory, filter='data')
+        nuvio = Path(directory) / pin['directory']
+        polish.patch_nuvio(nuvio)
+        return (nuvio / 'js/ui/screens/player/playerScreenMethods-68-load-subtitles.js').read_text()
+
+
 def frontend_file(relative):
     pin = next(p for p in json.loads((ROOT / 'deps.lock').read_text())['artifacts']
                if p['id'] == 'nuvio-tv-source')
@@ -31,8 +49,7 @@ def frontend_file(relative):
 
 class SubtitleHandoffTests(unittest.TestCase):
     def test_real_repository_publishes_before_slow_addon_or_candidate_id(self):
-        loader = subtitle_handoff.patch_loader_source(frontend_file(
-            'js/ui/screens/player/playerScreenMethods-68-load-subtitles.js'))
+        loader = polished_loader()
         original_repository = frontend_file('js/data/repository/subtitleRepository.js')
         repository = subtitle_handoff.patch_repository_source(original_repository)
         merge = frontend_file('js/ui/screens/player/playerScreenMethods-12-normalize-embedded-audio-tracks.js')
@@ -215,17 +232,29 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
      pending[2]([{url:'https://subs.invalid/new.srt'}]);await changed;
      assert.equal(screen.subtitles[0].url,'https://subs.invalid/new.srt');
    }
-   // Actual remount resets the ordinary token. Before adaptation both
-   // requests become token 1, so the old mount can overwrite the new list.
+   // 1.10.1 remount increments subtitleLoadToken instead of resetting it to 0.
+   // A late result from the previous mount must not replace the new list.
    const base=pending.length;
    vm.runInContext('(function(){'+data.remount+'}).call(screen)',ctx);
    const oldMount=screen.loadSubtitles();
    vm.runInContext('(function(){'+data.remount+'}).call(screen)',ctx);
    const newMount=screen.loadSubtitles();assert.notEqual(oldMount,newMount);
    pending[base]([{url:'https://subs.invalid/old-mount.srt'}]);await oldMount;
-   assert.equal(screen.subtitles.length,adapted?0:1);
+   assert.equal(screen.subtitles.length,0);
    pending[base+1]([{url:'https://subs.invalid/new-mount.srt'}]);await newMount;
    assert.equal(screen.subtitles[0].url,'https://subs.invalid/new-mount.srt');
+   // Collide subtitleLoadToken with the previous request. Upstream then accepts
+   // the late result. The PS5 adapter still drops it because the mount changed.
+   const collision=pending.length;
+   vm.runInContext('(function(){'+data.remount+'}).call(screen)',ctx);
+   const staleMount=screen.loadSubtitles();
+   const staleToken=screen.subtitleLoadToken;
+   vm.runInContext('(function(){'+data.remount+'}).call(screen)',ctx);
+   screen.loadSubtitles();
+   screen.subtitleLoadToken=staleToken;
+   pending[collision]([{url:'https://subs.invalid/collided-mount.srt'}]);await staleMount;
+   if(adapted) assert.equal(screen.subtitles.length,0);
+   else assert.equal(screen.subtitles[0].url,'https://subs.invalid/collided-mount.srt');
    assert.equal(await ctx.__nuvioSendSubtitles('session-one'),false);
  }
  assert.deepEqual(results,[0,1]);
