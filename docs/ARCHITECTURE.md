@@ -499,8 +499,12 @@ The four-second discovery limit can still exclude slower responses.
 ## In-app self-update
 
 When the update check finds a newer `speed-y/nuvio-pro-ps5` release with a SHA-256 digest on `PPSA99996.zip`, the update prompt offers an Install button on PS5.
-`scripts/ps5-self-update.c` launches `/app0/self-updater.elf` through the loopback ELF loader on port 9021 and half-closes the transfer so older and newer loaders both start the helper.
-The helper reads a one-time loopback port and nonce from `/data/evoplayer/self-update.rendezvous`, connects back to the app, and receives the release ZIP over the `PSU1` stream.
+`scripts/ps5-self-update.c` sends `/app0/self-updater.elf` to the loopback ELF loader on port 9021 and keeps that connection open.
+A size-bounded loader starts the helper and leaves the same connection as standard input and output.
+The helper writes `PSU1-LOADER` and then speaks the `PSU1` stream on that connection.
+ProsperoStore uses this same loader channel for its self-update helper.
+Loaders that read until EOF start the helper only after the app half-closes the transfer.
+For those loaders, the helper reads a one-time loopback port and nonce from `/data/nuvio/self-update.rendezvous` and connects back.
 The helper verifies the SHA-256 digest, checks ZIP paths and symlinks, unpacks onto the same drive with `0777` permissions, and verifies `sce_sys/param.json` before reporting `staged`.
 After the browser flushes storage and sends `apply`, EVO drains the GPU and exits cleanly.
 The helper waits for `/mnt/sandbox/PPSA99996_*` to disappear and swaps the replaced entries atomically, rolling back on error.

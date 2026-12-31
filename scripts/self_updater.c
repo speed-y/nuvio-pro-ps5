@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -43,6 +44,69 @@
 #include <ps5/klog.h>
 #include <sys/mount.h>
 int sceKernelSendNotificationRequest(int device, void *request, size_t size, int blocking);
+#endif
+
+#if !defined(SELF_UPDATE_LIBRARY) || defined(SELF_UPDATE_CHANNEL_PROBE)
+/* One stdin byte consumed while checking whether the loader connection is open. */
+static int s_stdin_held = -1;
+
+#ifndef SELF_UPDATE_CHANNEL_PROBE
+static long stdin_read_cb(void *user, void *data, size_t size)
+{
+    if (size > 0 && s_stdin_held >= 0) {
+        ((uint8_t *)data)[0] = (uint8_t)s_stdin_held;
+        s_stdin_held = -1;
+        return 1;
+    }
+    int fd = (int)(intptr_t)user;
+    for (;;) {
+        ssize_t n = read(fd, data, size);
+        if (n < 0 && errno == EINTR) continue;
+        return (long)n;
+    }
+}
+#endif
+
+/* Announce on stdout, then return 1 when stdin is still open.
+ * A section-bounded loader keeps this connection. An EOF-reading loader
+ * has already closed stdin, so the helper connects back instead. */
+static int helper_loader_channel_ready(void)
+{
+    const char banner[] = SELF_UPDATE_LOADER_BANNER "\n";
+    size_t banner_len = sizeof banner - 1;
+    size_t sent = 0;
+    while (sent < banner_len) {
+        ssize_t n = write(STDOUT_FILENO, banner + sent, banner_len - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        sent += (size_t)n;
+    }
+
+    struct pollfd pfd = {STDIN_FILENO, POLLIN, 0};
+    int rc;
+    do {
+        rc = poll(&pfd, 1, 0);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return 0;
+    if (rc == 0) return 1;
+
+    int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+    if (flags < 0) return 0;
+    if (fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) != 0) return 0;
+    unsigned char c = 0;
+    ssize_t n;
+    do {
+        n = read(STDIN_FILENO, &c, 1);
+    } while (n < 0 && errno == EINTR);
+    int saved = errno;
+    (void)fcntl(STDIN_FILENO, F_SETFL, flags);
+    if (n == 1) {
+        s_stdin_held = (int)c;
+        return 1;
+    }
+    if (n < 0 && (saved == EAGAIN || saved == EWOULDBLOCK)) return 1;
+    return 0;
+}
 #endif
 
 typedef struct {
@@ -1737,6 +1801,11 @@ int main(void)
     env.notify = ps5_notify;
     env.log = ps5_log;
 
+    if (helper_loader_channel_ready()) {
+        self_update_io_t io = {stdin_read_cb, stdout_write_cb, (void *)(intptr_t)STDIN_FILENO};
+        return self_update_run(&env, &io);
+    }
+
     int sock = open_rendezvous();
     if (sock >= 0) {
         self_update_io_t io = {fd_read_cb, fd_write_cb, (void *)(intptr_t)sock};
@@ -1745,9 +1814,16 @@ int main(void)
         close(sock);
         return rc;
     }
-    /* Direct stdio PSU1 fallback when invoked without rendezvous (elfldr >= v0.21). */
-    self_update_io_t io = {fd_read_cb, stdout_write_cb, (void *)(intptr_t)STDIN_FILENO};
+    /* Direct stdio PSU1 when the loader connection is already at end of file. */
+    self_update_io_t io = {stdin_read_cb, stdout_write_cb, (void *)(intptr_t)STDIN_FILENO};
     return self_update_run(&env, &io);
+}
+#endif
+
+#ifdef SELF_UPDATE_CHANNEL_PROBE
+int main(void)
+{
+    return helper_loader_channel_ready() ? 0 : 2;
 }
 #endif
 

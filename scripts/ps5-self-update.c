@@ -1,11 +1,13 @@
 /* Included in evo_webui.c. Native PS5 in-app self-update worker and endpoints.
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Launches /app0/self-updater.elf through the loopback ELF loader (half-closing
- * the transfer so pre-v0.21 and newer loaders both start the payload), accepts
- * its one-time loopback rendezvous connection, streams the verified release ZIP
- * over PSU1 via FFmpeg's HTTPS client, and requests a clean GPU-drained app exit
- * once the helper confirms "applying".
+ * Sends /app0/self-updater.elf to the loopback ELF loader and keeps that
+ * connection open, the same way ProsperoStore talks to its helper. A
+ * section-bounded loader starts the helper and leaves the socket as stdin and
+ * stdout. If the helper does not announce itself, the transfer half-closes for
+ * loaders that read until EOF and the helper connects back through a one-time
+ * rendezvous file. The verified release ZIP then streams over PSU1, and the
+ * app requests a clean GPU-drained exit once the helper confirms "applying".
  */
 #include "ps5_self_update_protocol.h"
 #include "cJSON.h"
@@ -263,20 +265,23 @@ static int upd_write_rendezvous(uint16_t port, const char nonce[33])
     char *slash = strrchr(dir, '/');
     if (slash && slash != dir) {
         *slash = '\0';
-        (void)mkdir(dir, 0755);
+        (void)mkdir(dir, 0777);
     }
     unlink(tmp);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
     if (fd < 0) return 0;
     char line[96];
     int n = snprintf(line, sizeof line, "%u %s\n", (unsigned)port, nonce);
     int ok = n > 0 && write(fd, line, (size_t)n) == n && fsync(fd) == 0;
     ok = close(fd) == 0 && ok;
+    /* The helper runs outside the title sandbox. Mode 0777 avoids EACCES. */
+    ok = ok && chmod(tmp, 0777) == 0;
     ok = ok && rename(tmp, SELF_UPDATE_RENDEZVOUS_PATH) == 0;
     if (!ok) unlink(tmp);
     return ok;
 }
 
+/* Send the helper ELF and return the open loader socket, or -1. */
 static int upd_send_helper_to_loader(void)
 {
     int pfd = open(SELF_UPDATE_HELPER_PATH, O_RDONLY);
@@ -324,17 +329,28 @@ static int upd_send_helper_to_loader(void)
         }
     }
     close(pfd);
-    if (ok) {
-        /* Half-close so both pre-v0.21 (EOF-reading) and newer ELF loaders start the helper. */
-        (void)shutdown(fd, SHUT_WR);
+    if (!ok) {
+        close(fd);
+        return -1;
     }
-    close(fd);
-    return ok ? 0 : -1;
+    /* Keep the socket open. A section-bounded loader hands it to the helper. */
+    return fd;
 }
 
-static int upd_open_helper_channel(int *out_fd, char *err, size_t err_cap)
+static int upd_wait_loader_banner(int fd, char *err, size_t err_cap)
 {
-    *out_fd = -1;
+    char line[64];
+    int rc = upd_recv_line(fd, line, sizeof line, SELF_UPDATE_LOADER_WAIT_MS, 1);
+    if (rc == -2) {
+        snprintf(err, err_cap, "Cancelled");
+        return -2;
+    }
+    if (rc == 0 && strcmp(line, SELF_UPDATE_LOADER_BANNER) == 0) return 0;
+    return -1;
+}
+
+static int upd_rendezvous_channel(int loader_fd, char *err, size_t err_cap)
+{
     int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (lfd < 0) {
         snprintf(err, err_cap, "Could not open local update socket");
@@ -363,12 +379,8 @@ static int upd_open_helper_channel(int *out_fd, char *err, size_t err_cap)
         snprintf(err, err_cap, "Could not prepare update helper handshake");
         return -1;
     }
-    if (upd_send_helper_to_loader() != 0) {
-        unlink(SELF_UPDATE_RENDEZVOUS_PATH);
-        close(lfd);
-        snprintf(err, err_cap, "No ELF loader answered on port %d", SELF_UPDATE_LOADER_PORT);
-        return -1;
-    }
+    /* Loaders that read until EOF start the helper only after this half-close. */
+    (void)shutdown(loader_fd, SHUT_WR);
 
     int64_t deadline = upd_now_ms() + 15000;
     int cfd = -1;
@@ -400,6 +412,32 @@ static int upd_open_helper_channel(int *out_fd, char *err, size_t err_cap)
         snprintf(err, err_cap, "The update helper did not connect back");
         return -1;
     }
+    return cfd;
+}
+
+static int upd_open_helper_channel(int *out_fd, char *err, size_t err_cap)
+{
+    *out_fd = -1;
+    unlink(SELF_UPDATE_RENDEZVOUS_PATH);
+    int loader_fd = upd_send_helper_to_loader();
+    if (loader_fd < 0) {
+        snprintf(err, err_cap, "No ELF loader answered on port %d", SELF_UPDATE_LOADER_PORT);
+        return -1;
+    }
+
+    int banner = upd_wait_loader_banner(loader_fd, err, err_cap);
+    if (banner == -2) {
+        close(loader_fd);
+        return -2;
+    }
+    if (banner == 0) {
+        *out_fd = loader_fd;
+        return 0;
+    }
+
+    int cfd = upd_rendezvous_channel(loader_fd, err, err_cap);
+    close(loader_fd);
+    if (cfd < 0) return strcmp(err, "Cancelled") == 0 ? -2 : -1;
     *out_fd = cfd;
     return 0;
 }
