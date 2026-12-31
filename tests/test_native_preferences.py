@@ -38,6 +38,8 @@ def frontend_dtos(directory):
         ('09-format-bytes', ('normalizeSubtitleLanguageKey', 'extractSubtitleLanguageSetting')),
     ):
         source = frontend_file(PLAYER + 'playerScreenHelpers-' + filename + '.js')
+        if filename == '06-get-track-flag-candidates':
+            helpers += source[source.index('const FORCED_NAME_PATTERN'):source.index('export function isForcedSubtitleTrack')]
         helpers += '\n'.join(export(source, name) for name in names) + '\n'
     helpers += 'const { normalizeSubtitleLanguageAlias, normalizeHbsLanguageAlias } = (() => {\n' + frontend_file(
         'js/core/player/subtitleLanguageAliases.js').replace('export ', '') + \
@@ -45,8 +47,8 @@ def frontend_dtos(directory):
     # Execute the actual methods objects (not mock preference helpers).
     for filename in ('50-scroll-subtitle-rail-node-into-view',
                      '51-get-startup-preferred-subtitle-language-targets'):
-        helpers += frontend_file(PLAYER + 'playerScreenMethods-' + filename + '.js').replace(
-            'import * as internals from "./playerScreenContext.js";', '').replace('export function', 'function')
+        helpers += re.sub(r'^import .*;\n', '', frontend_file(PLAYER + 'playerScreenMethods-' + filename + '.js'),
+                          flags=re.M).replace('export function', 'function')
     source = native_preferences.patch_frontend_source((ROOT / 'scripts/ps5-subtitles.js').read_text())
     data = Path(directory) / 'frontend.json'
     data.write_text(json.dumps({'helpers': helpers, 'bridge': source,

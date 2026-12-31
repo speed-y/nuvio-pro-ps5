@@ -332,7 +332,7 @@ class FrontendPatchTests(unittest.TestCase):
         from tests.test_subtitle_handoff import frontend_file
         sources = dict(FRONTEND)
         for name in ('js/data/local/streamPreferencesStore.js', 'js/data/local/streamLinkCacheStore.js',
-                     'js/data/repository/skipIntroRepository.js'):
+                     'js/core/player/httpHeaderValidation.js', 'js/data/repository/skipIntroRepository.js'):
             sources[name] = frontend_file(name)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -387,6 +387,7 @@ let stored = {};
 const linkContext = vm.createContext({__NUVIO_PS5__:false, URL,
   ProfileManager:{getActiveProfileId:()=> '1'}, isExpiredStreamUrl:()=>false,
   LocalStore:{get:()=>stored,set:(key,value)=>stored=value}});
+load('httpHeaderValidation.js', linkContext);
 load('streamLinkCacheStore.js', linkContext);
 // Seed a real non-PS5 cache so the PS5 read guard cannot pass on an empty cache.
 assert.equal(vm.runInContext('StreamLinkCacheStore.save({itemId:"tt1"}, {url:"https://media.invalid/?token=fixture", streamName:"Test"})', linkContext), true);
@@ -399,7 +400,9 @@ assert.equal(vm.runInContext('StreamLinkCacheStore.getValid({itemId:"tt2"}, 6000
 let requests = 0; let complete;
 const cacheContext = vm.createContext({ URL, AbortController, setTimeout, clearTimeout,
   withRequestTimeout: (fn) => fn(null),
-  INTRODB_API_URL:'https://metadata.invalid', Platform:{isWebOS:()=>false,isTizen:()=>false},
+  INTRODB_API_URL:'https://metadata.invalid', Platform:{isWebOS:()=>false,isTizen:()=>false,isTv:()=>false},
+  hasVidaaRuntime:()=>false,
+  segmentCategory:(type)=>({intro:'opening',op:'opening','mixed-op':'opening',outro:'ending',ed:'ending','mixed-ed':'ending',credits:'ending',ending:'ending',recap:'recap'}[String(type||'').trim().toLowerCase()]||null),
   fetch: () => { ++requests; return new Promise(resolve => complete = value => resolve({ok:true,json:async()=>value})); } });
 load('skipIntroRepository.js', cacheContext);
 const lookup = () => vm.runInContext('skipIntroRepository.getMovieSkipIntervals({imdbId:"tt1"})', cacheContext);

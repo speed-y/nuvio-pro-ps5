@@ -1081,7 +1081,9 @@ def patch_release_check(nuvio):
     title: String(release.name || tag).trim() || tag,
     notes: String(release.body || "").trim(),
     releaseUrl: String(release.html_url || "").trim() || null,
-    webosPackage: parseWebosPackage(release, tag)
+    webosPackage: parseWebosPackage(release, tag),
+    tizenPackage: parseTizenPackage(release, tag),
+    vidaaPackage: parseVidaaPackage(release, tag)
   };
 }''', '''const FORK_VERSION_TAG = /^v?(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)$/;
 
@@ -1134,9 +1136,20 @@ export function chooseNewestRelease(releases, currentVersion) {
   }
   return best;
 }''')
-    replace(service, '''      const release = parseLatestRelease(await response.json());
+    replace(service, '''      const payload = await response.json();
+      if (platform === "vega" && !hasVegaPackage(payload)) return null;
+      const release = parseLatestRelease(payload);
       if (!release || !isRemoteAppVersionNewer(release.tag, currentVersion)) {
         return null;
+      }
+      // The release workflow uploads the packages a few minutes after publishing,
+      // and both self-update and Nuvio TV Installer need them.
+      if (platform === "tizen" && !release.tizenPackage) return null;
+      if (platform === "webos" && !release.webosPackage) return null;
+      if (platform === "vidaa" && !release.vidaaPackage) return null;
+      if (platform === "vega") {
+        release.vegaPackage = globalThis.__NUVIO_VEGA_UPDATE__?.packageFor(payload) || null;
+        release.assetSizeBytes = release.vegaPackage?.size || 0;
       }
       return release;''',
         '''      const release = chooseNewestRelease(await response.json(), currentVersion);
@@ -1145,12 +1158,12 @@ export function chooseNewestRelease(releases, currentVersion) {
                     nuvio/'js/core/update/ps5SelfUpdate.js')
     prompt = nuvio/'js/ui/components/appUpdatePrompt.js'
     replace(prompt,
-        'import { resolveHomebrewInstaller } from "../../core/update/homebrewUpdateInstaller.js";',
-        'import { resolveHomebrewInstaller } from "../../core/update/homebrewUpdateInstaller.js";\n'
+        'import { resolveTizenSelfUpdater } from "../../core/update/tizenSelfUpdate.js";',
+        'import { resolveTizenSelfUpdater } from "../../core/update/tizenSelfUpdate.js";\n'
         'import { resolvePs5Installer } from "../../core/update/ps5SelfUpdate.js";')
     replace(prompt,
-        '{ documentRef = globalThis.document, onClose, resolveInstaller = resolveHomebrewInstaller } = {}',
-        '{ documentRef = globalThis.document, onClose, resolveInstaller = (u) => (globalThis.__NUVIO_PS5__ ? resolvePs5Installer(u) : resolveHomebrewInstaller(u)) } = {}')
+        '{ documentRef = globalThis.document, onClose, resolveInstaller = resolveUpdateInstaller } = {}',
+        '{ documentRef = globalThis.document, onClose, resolveInstaller = (u) => (globalThis.__NUVIO_PS5__ ? resolvePs5Installer(u) : resolveUpdateInstaller(u)) } = {}')
     replace(prompt, '''      await installer.install(({ installing, percent }) => {
         if (installing) {
           setLabel(t("update_installing_ellipsis", "Installing…"));
@@ -1203,19 +1216,31 @@ export function chooseNewestRelease(releases, currentVersion) {
       notifyClosed();
     }''')
     replace(prompt, '''        dialog?.setSubtitle(
-          t(
-            "update_homebrew_available",
-            "Install this update through Homebrew Channel. The app closes when it is done."
-          )
+          Platform.isTizen()
+            ? t(
+                "update_tizen_self_available",
+                "Install this update directly on the TV. The app restarts when it is done."
+              )
+            : t(
+                "update_homebrew_available",
+                "Install this update through Homebrew Channel. The app closes when it is done."
+              )
         );''', '''        dialog?.setSubtitle(
-          resolved.subtitle || t(
-            "update_homebrew_available",
-            "Install this update through Homebrew Channel. The app closes when it is done."
-          )
+          resolved.subtitle || (Platform.isTizen()
+            ? t(
+                "update_tizen_self_available",
+                "Install this update directly on the TV. The app restarts when it is done."
+              )
+            : t(
+                "update_homebrew_available",
+                "Install this update through Homebrew Channel. The app closes when it is done."
+              ))
         );''')
     replace(prompt, '''    subtitle: t(
-      "update_installer_required",
-      "Use Nuvio TV Installer to update the app on your TV."
+      Platform.isVidaa() ? "update_vidaa_installer_required" : "update_installer_required",
+      Platform.isVidaa()
+        ? "Use Nuvio TV Installer to update the app, then restart the TV."
+        : "Use Nuvio TV Installer to update the app on your TV."
     ),''', '''    subtitle: t(
       "update_installer_required",
       "Download the newer Nuvio Pro package from this project's GitHub releases."
@@ -1519,8 +1544,8 @@ def patch_nuvio(nuvio):
 
   async onKeyDown(event) {''')
     search=nuvio/'js/ui/screens/search/searchScreenMethods-01-get-route-state-key.js'
-    replace(search, '/* eslint-disable no-unused-vars */',
-        '/* eslint-disable no-unused-vars */\nimport { requestPs5SearchKeyboard } from "../../navigation/ps5-text-input.js";')
+    replace(search, 'import * as internals from "./searchScreen.js";',
+        'import { requestPs5SearchKeyboard } from "../../navigation/ps5-text-input.js";\nimport * as internals from "./searchScreen.js";')
     replace(search, '      this.render();\n\n      void sidebarProfilePromise.then',
         '      this.render();\n      void requestPs5SearchKeyboard(navigationContext);\n\n      void sidebarProfilePromise.then')
     replace(search,
@@ -1654,10 +1679,6 @@ def patch_nuvio(nuvio):
         '                ${this.getActiveResumeProgress() ? `<button',
         '''                ${globalThis.__NUVIO_PS5__ ? '<button class="series-secondary-btn focusable" data-action="ps5PlayOptions">Play options</button>' : ""}
                 ${this.getActiveResumeProgress() ? `<button''')
-    replace(detail/'metaDetailsScreenMethods-08-render-external-ratings-row.js',
-        '            <div class="card focusable" data-action="toggleLibrary">',
-        '''            ${globalThis.__NUVIO_PS5__ ? '<div class="card focusable" data-action="ps5PlayOptions">Play options</div>' : ""}
-            <div class="card focusable" data-action="toggleLibrary">''')
     replace(detail/'metaDetailsScreenMethods-26-on-key-down.js',
         '      if (action === "playDefault") {',
         '''      if (globalThis.__NUVIO_PS5__ && action === "ps5PlayOptions") {
@@ -1675,8 +1696,8 @@ def patch_nuvio(nuvio):
         'if ((code === 38 || code === 40) && !(activeField && this.textDialog.multiline)) {',
         'if ((code === 38 || code === 40) && (globalThis.__NUVIO_PS5__ || !(activeField && this.textDialog.multiline))) {')
     replace(nuvio/'js/ui/screens/settings/settingsScreenMethods-10-render-playback-section.js',
-        '      registerPlaybackActionsPart02.call(this, model);',
-        '''      registerPlaybackActionsPart02.call(this, model);
+        '      const essentialMarkup = registerPlaybackActionsPart02.call(this, model);',
+        '''      const essentialMarkup = registerPlaybackActionsPart02.call(this, model);
       if (globalThis.__NUVIO_PS5__) {
         this.actionMap.set("playback:ps5-native", () => document.getElementById("__evoClose")?.click());
         this.actionMap.set("playback:ps5-speedtest", () => showPs5Speedtest());
@@ -1689,6 +1710,17 @@ def patch_nuvio(nuvio):
         '''          ${this.renderSectionHeader(SECTION_META.find((item) => item.id === "playback"))}
           ${globalThis.__NUVIO_PS5__ ? this.renderActionRow({ focusKey: "playback:ps5-native", title: "Player settings", subtitle: "Open the native PS5 player settings" }) : ""}
           ${globalThis.__NUVIO_PS5__ ? this.renderActionRow({ focusKey: "playback:ps5-speedtest", title: "Speed test", subtitle: "Test native download speed to TorBox" }) : ""}''')
+    replace(nuvio/'js/ui/screens/settings/settingsScreenPlaybackActions-02.js',
+        '''            ${this.renderSectionHeader({
+              labelKey: "essential_playback_header_title",
+              subtitleKey: "essential_playback_header_subtitle"
+            })}''',
+        '''            ${this.renderSectionHeader({
+              labelKey: "essential_playback_header_title",
+              subtitleKey: "essential_playback_header_subtitle"
+            })}
+            ${globalThis.__NUVIO_PS5__ ? this.renderActionRow({ focusKey: "playback:ps5-native", title: "Player settings", subtitle: "Open the native PS5 player settings" }) : ""}
+            ${globalThis.__NUVIO_PS5__ ? this.renderActionRow({ focusKey: "playback:ps5-speedtest", title: "Speed test", subtitle: "Test native download speed to TorBox" }) : ""}''')
     router=nuvio/'js/ui/navigation/routerMethods-02-complete-route-return-back-guard.js'
     router.write_text(patch_resume_router(router.read_text()))
     # 1.3.11 published a local Nuvio Sync snapshot while the cold pull was still
@@ -1726,13 +1758,13 @@ def patch_nuvio(nuvio):
     # 1.3.11 returned before flushing live playback. A restored progressSession
     # can also carry completedKeys as a plain object after LocalStore JSON.
     replace(nuvio/'js/core/player/playerControllerMethods-20-flush-progress.js',
-        """      if (this.currentPlaybackIsLive === true) {
+        """      if (this.currentPlaybackIsLive === true || this.isLivePlaybackItemType?.() === true) {
         return false;
       }
       const active = context || this.createProgressContext();""",
         "      const active = context || this.createProgressContext();")
     replace(nuvio/'js/core/player/playerControllerMethods-19-pause.js',
-        """      if (this.currentPlaybackIsLive === true) {
+        """      if (this.currentPlaybackIsLive === true || this.isLivePlaybackItemType?.() === true) {
         return false;
       }
       const context = this.createProgressContext();""",
@@ -1758,24 +1790,19 @@ def patch_nuvio(nuvio):
     # Hide a Home catalog only when search is required, not when any extra is.
     replace(nuvio/'js/core/addons/homeCatalogs.js',
         """export function catalogShouldShowOnHome(catalog = {}) {
-  // A required extra (search, genre, ...) makes the catalog unusable as a
-  // parameterless Home row; AIOStreams/AIOMetadata also mark those catalogs
-  // showInHome=false, but not every addon does.
-  if (catalogRequiresExtras(catalog)) {
+  const required = requiredExtraNames(catalog);
+  if (required.has("search")) {
     return false;
   }
-  return catalog?.hasExplicitShowInHome !== true || catalog?.showInHome === true;
+  if (catalog?.hasExplicitShowInHome === true) {
+    return catalog.showInHome === true;
+  }
+  const defaults = catalogRequiredExtraDefaults(catalog);
+  return Array.from(required).every((name) => name in defaults);
 }""",
         """export function catalogShouldShowOnHome(catalog = {}) {
-  const isSearchOnly =
-    Array.isArray(catalog?.extra) &&
-    catalog.extra.some(
-      (entry) =>
-        String(entry?.name || entry || \"\")
-          .trim()
-          .toLowerCase() === \"search\" && Boolean(entry?.isRequired)
-    );
-  if (isSearchOnly) {
+  const required = requiredExtraNames(catalog);
+  if (required.has("search")) {
     return false;
   }
   return catalog?.hasExplicitShowInHome !== true || catalog?.showInHome === true;
@@ -1916,16 +1943,17 @@ def patch_nuvio(nuvio):
         this.continueWatchingHydratedFromSnapshot = Boolean(this.continueWatchingDisplay.length);
       }''')
     replace(nuvio/'js/data/repository/skipIntroRepository.js',
-        '    const response = await fetch(url, {',
-        '''    // IntroDB does not allow the console's loopback browser origin.
-    // Keep its existing mapping/cache and fetch only this service natively.
-    const endpoint = new URL(url);
-    const target = globalThis.__NUVIO_PS5__ && endpoint.origin === "https://api.introdb.app" && endpoint.pathname === "/segments"
-      ? "/evo/skip-metadata" + endpoint.search : url;
-    const response = await fetch(target, {''')
+        '''      const read = hasVidaaRuntime() ? fetchVidaaRead : fetch;
+      const response = await read(url, {''',
+        '''      // IntroDB does not allow the console's loopback browser origin.
+      // Keep its existing mapping/cache and fetch only this service natively.
+      const endpoint = new URL(url);
+      const target = globalThis.__NUVIO_PS5__ && endpoint.origin === "https://api.introdb.app" && endpoint.pathname === "/segments"
+        ? "/evo/skip-metadata" + endpoint.search : url;
+      const read = hasVidaaRuntime() ? fetchVidaaRead : fetch;
+      const response = await read(target, {''')
     app=nuvio/'js/app.js'
-    replace(app, '''const materialIconsStylesheetLoaded = loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.icons);
-void loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.text);''', '''function loadRemoteStylesheetWithRetry(href, onRecovered) {
+    replace(app, 'void loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.text);', '''function loadRemoteStylesheetWithRetry(href, onRecovered) {
   const first = loadRemoteStylesheet(href);
   if (!globalThis.__NUVIO_PS5__ || typeof window === "undefined") {
     return first;
@@ -1974,13 +2002,6 @@ void loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.text);''', '''function loadRem
   return first;
 }
 
-const materialIconsStylesheetLoaded = loadRemoteStylesheetWithRetry(REMOTE_FONT_STYLESHEETS.icons, () => {
-  try {
-    document.fonts?.load?.('24px "Material Icons"', "home")?.then(() => {
-      document.documentElement.classList.add("material-icons-ready");
-    }).catch(() => {});
-  } catch (_) {}
-});
 void loadRemoteStylesheetWithRetry(REMOTE_FONT_STYLESHEETS.text);''')
     replace(app, 'let hasSelectedProfileThisSession = false;',
         'let hasSelectedProfileThisSession = false;\n' +
@@ -2077,11 +2098,12 @@ import { normalizeNextEpisodeThresholdMode, normalizeThresholdMinutesBeforeEnd,
   if (globalThis.__NUVIO_PS5__ && !canResumePs5Playback()) {
     await ProfileSyncService.pull();
   }''')
-    replace(app, '          ProfileManager.isRememberLastProfileEnabled() &&\n          ProfileManager.hasEverSelectedProfile()',
-        '          canResumePs5Playback() || (\n'
-        '            ProfileManager.isRememberLastProfileEnabled() &&\n'
-        '            ProfileManager.hasEverSelectedProfile()\n'
-        '          )')
+    replace(app, '    ProfileManager.isRememberLastProfileEnabled() &&\n    ProfileManager.hasEverSelectedProfile() &&\n    !activeProfileHasPin',
+        '    canResumePs5Playback() || (\n'
+        '      ProfileManager.isRememberLastProfileEnabled() &&\n'
+        '      ProfileManager.hasEverSelectedProfile() &&\n'
+        '      !activeProfileHasPin\n'
+        '    )')
     experience=nuvio/'js/core/profile/experienceModeRouting.js'
     replace(experience, 'export function resolveExperienceRoute(profileId) {',
         '''import { AuthManager } from "../auth/authManager.js";

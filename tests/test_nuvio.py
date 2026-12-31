@@ -864,7 +864,7 @@ class UIIndexTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             ui=Path(tmp)/'ui';ui.mkdir()
-            (ui/'index.html').write_text('<html><head></head><body></body></html>')
+            (ui/'index.html').write_text('<html><head><title>Nuvio</title></head><body></body></html>')
             (ui/'nuvio.env.js').write_text('var values = '+json.dumps(dict.fromkeys(official,''))+';')
             package=Path(tmp)/'official.zip'
             with zipfile.ZipFile(package,'w') as z:
@@ -877,11 +877,11 @@ class UIIndexTests(unittest.TestCase):
 
     def test_ps5_index_paints_black_before_the_app_css(self):
         source=('<!doctype html>\n<html lang="en">\n  <head>\n'
-                '    <title>Nuvio TV</title>\n'
+                '    <title>Nuvio</title>\n'
                 '    <link rel="stylesheet" href="css/bundle.css" />\n  </head>\n  <body></body>\n</html>\n')
         html=build.patch_index(source)
         self.assertIn('<title>Nuvio Pro</title>',html)
-        self.assertNotIn('<title>Nuvio TV</title>',html)
+        self.assertNotIn('<title>Nuvio</title>',html)
         self.assertIn('cursor:none!important',html)
         self.assertLess(html.index('cursor:none!important'),html.index('css/bundle.css'))
         self.assertLess(html.index('background-color:#000'),html.index('css/bundle.css'))
@@ -890,6 +890,7 @@ class UIIndexTests(unittest.TestCase):
 
     def test_ps5_index_keeps_the_stylesheet_render_blocking(self):
         source=('<html>\n  <head>\n'
+                '    <title>Nuvio</title>\n'
                 '    <link rel="stylesheet" href="css/bundle.css" />\n  </head>\n'
                 '  <body></body>\n</html>\n')
         html=build.patch_index(source)

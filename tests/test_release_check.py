@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import polish
 
-FIXTURE = ROOT / 'tests/fixtures/nuvio-1.5.6'
+FIXTURE = ROOT / 'tests/fixtures/nuvio-1.10.1'
 
 
 class ReleaseCheckTests(unittest.TestCase):
@@ -22,10 +22,12 @@ class ReleaseCheckTests(unittest.TestCase):
             service = (tree / 'js/core/update/appUpdateService.js').read_text()
             prompt = (tree / 'js/ui/components/appUpdatePrompt.js').read_text()
             self.assertIn('speed-y/nuvio-pro-ps5/releases?per_page=30', service)
-            self.assertNotIn('NuvioMedia/NuvioTVSmart', service)
-            self.assertNotIn('Nuvio TV Installer', prompt)
+            self.assertNotIn('NuvioMedia/NuvioTVSmart/releases/latest', service)
+            self.assertIn("Download the newer Nuvio Pro package from this project's GitHub releases.", prompt)
+            self.assertNotIn('Use Nuvio TV Installer to update the app on your TV.', prompt)
             self.assertIn('Download package', prompt)
             self.assertIn('Open release', prompt)
+            self.assertIn('resolvePs5Installer', prompt)
             probe = tree / 'probe.mjs'
             probe.write_text(r'''
 import { chooseNewestRelease, parseLatestRelease } from "./js/core/update/appUpdateService.js";

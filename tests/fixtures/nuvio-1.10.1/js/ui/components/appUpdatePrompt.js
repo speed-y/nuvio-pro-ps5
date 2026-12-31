@@ -1,5 +1,7 @@
 import { I18n } from "../../i18n/index.js";
-import { resolveHomebrewInstaller } from "../../core/update/homebrewUpdateInstaller.js";
+import { Platform } from "../../platform/index.js";
+import { resolveTizenSelfUpdater } from "../../core/update/tizenSelfUpdate.js";
+import { resolveWebosUpdateInstaller } from "../../core/update/webosSelfUpdate.js";
 import { NuvioDialog } from "./nuvioDialog.js";
 
 let installInProgress = false;
@@ -62,14 +64,32 @@ export function buildReleaseNotesContent(notes, documentRef = globalThis.documen
   return container;
 }
 
-export function showAppUpdatePrompt(
-  update,
-  { documentRef = globalThis.document, onClose, resolveInstaller = resolveHomebrewInstaller } = {}
-) {
-  if (!update || !documentRef?.body) {
-    return null;
-  }
+function resolveUpdateInstaller(update) {
+  if (Platform.getName() === "vega" || Platform.isVidaa()) return Promise.resolve(null);
+  return Platform.isTizen() ? resolveTizenSelfUpdater(update) : resolveWebosUpdateInstaller(update);
+}
 
+function showManualInstallerNote(content, documentRef) {
+  if (
+    (!Platform.isTizen() && !Platform.isVidaa()) ||
+    content.querySelector?.(".app-update-manual-note")
+  ) {
+    return;
+  }
+  const note = documentRef.createElement("div");
+  note.className = "app-update-manual-note";
+  note.textContent = t(
+    Platform.isVidaa()
+      ? "update_vidaa_manual_installer_note"
+      : "update_tizen_manual_installer_note",
+    Platform.isVidaa()
+      ? "VIDAA updates are installed with Nuvio TV Installer on the same network. Install the new package over the current version, then restart the TV so the local service loads it. App data and settings are kept."
+      : "This update requires a manual installation with Nuvio TV Installer: it cannot be installed directly on the TV. Once this version is installed, future ordinary updates will install automatically on the TV."
+  );
+  content.appendChild(note);
+}
+
+function buildVersionContent(update, documentRef) {
   const content = documentRef.createElement("div");
   content.className = "app-update-content";
 
@@ -85,6 +105,24 @@ export function showAppUpdatePrompt(
 
   const notes = buildReleaseNotesContent(update.notes, documentRef);
   content.appendChild(notes);
+  return { content, notes };
+}
+
+function scrollNotes(notes, direction) {
+  const previous = notes.scrollTop;
+  notes.scrollTop += direction * Math.max(120, Math.round(notes.clientHeight * 0.7));
+  return notes.scrollTop !== previous;
+}
+
+export function showAppUpdatePrompt(
+  update,
+  { documentRef = globalThis.document, onClose, resolveInstaller = resolveUpdateInstaller } = {}
+) {
+  if (!update || !documentRef?.body) {
+    return null;
+  }
+
+  const { content, notes } = buildVersionContent(update, documentRef);
 
   const error = documentRef.createElement("div");
   error.className = "nuvio-dialog-error";
@@ -118,7 +156,7 @@ export function showAppUpdatePrompt(
     const downloading = t("update_downloading_ellipsis", "Downloading…");
     setLabel(downloading);
     try {
-      // webOS closes the app while replacing it, so this usually never resolves.
+      // webOS closes the app and Tizen reloads it, so this usually never resolves.
       await installer.install(({ installing, percent }) => {
         if (installing) {
           setLabel(t("update_installing_ellipsis", "Installing…"));
@@ -128,7 +166,7 @@ export function showAppUpdatePrompt(
       });
       close();
     } catch (failure) {
-      console.warn("Homebrew Channel update failed", failure);
+      console.warn("Update install failed", failure);
       error.textContent = t(
         "update_homebrew_failed",
         "The update could not be installed. Try again, or use Nuvio TV Installer."
@@ -143,18 +181,16 @@ export function showAppUpdatePrompt(
   dialog = new NuvioDialog({
     title: t("update_title", "App Update"),
     subtitle: t(
-      "update_installer_required",
-      "Use Nuvio TV Installer to update the app on your TV."
+      Platform.isVidaa() ? "update_vidaa_installer_required" : "update_installer_required",
+      Platform.isVidaa()
+        ? "Use Nuvio TV Installer to update the app, then restart the TV."
+        : "Use Nuvio TV Installer to update the app on your TV."
     ),
     widthVw: 52.1,
     panelClassName: "app-update-dialog",
     actionsClassName: "app-update-actions",
     content,
-    onVerticalNavigate(direction) {
-      const previous = notes.scrollTop;
-      notes.scrollTop += direction * Math.max(120, Math.round(notes.clientHeight * 0.7));
-      return notes.scrollTop !== previous;
-    },
+    onVerticalNavigate: (direction) => scrollNotes(notes, direction),
     buttons: [
       {
         key: "ok",
@@ -173,15 +209,24 @@ export function showAppUpdatePrompt(
   if (!installInProgress) {
     resolveInstaller(update)
       .then((resolved) => {
-        if (!resolved || closed) {
+        if (closed) {
+          return;
+        }
+        if (!resolved) {
+          showManualInstallerNote(content, documentRef);
           return;
         }
         installer = resolved;
         dialog?.setSubtitle(
-          t(
-            "update_homebrew_available",
-            "Install this update through Homebrew Channel. The app closes when it is done."
-          )
+          Platform.isTizen()
+            ? t(
+                "update_tizen_self_available",
+                "Install this update directly on the TV. The app restarts when it is done."
+              )
+            : t(
+                "update_homebrew_available",
+                "Install this update through Homebrew Channel. The app closes when it is done."
+              )
         );
         dialog?.setButtons(
           [
@@ -191,7 +236,11 @@ export function showAppUpdatePrompt(
           { actionsClassName: "app-update-actions app-update-actions-install" }
         );
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!closed) {
+          showManualInstallerNote(content, documentRef);
+        }
+      });
   }
 
   return dialog;

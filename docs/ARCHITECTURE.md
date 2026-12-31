@@ -56,9 +56,12 @@ The old upstream identity is `PPSA99997`. Historical evidence retains that ident
 patches show changes to upstream files. The adapters also copy the loading
 artwork and the RML assets. The patches alone do not perform the full build.
 
-The browser UI uses Nuvio TV 1.5.6. EVO remains pinned to v0.13.5 with the existing native patches.
-Upstream now supplies nullable collection-rating normalization, manual source selection, series-wide stream preference lookup and eager stream-list focus retention.
-Upstream also removed duplicate onboarding key listeners and checks subtitle addon prefixes against resolved canonical IDs.
+The browser UI uses Nuvio TV 1.10.1. EVO remains pinned to v0.13.5 with the existing native patches.
+Upstream 1.10.1 names the page Nuvio and bundles Material Icons with the UI.
+Playback settings include a shorter Essential page. The PS5 adapter adds Player settings and Speed test on both playback pages.
+Home can show a catalog when every required extra has a default. The PS5 adapter still hides only catalogs that require search.
+Skip lookup still queries IntroDB. It can also query AniSkip and Anime-Skip. The PS5 proxy still covers only IntroDB segment requests.
+Upstream can pack profile envelopes before it stores them. Unpacked values from earlier builds remain readable.
 PS5 adapters retain initial row-0 stream focus, skip browser OpenSubtitles range probes and defer preference writes until native playback succeeds.
 The adapters disable the stream-link cache on PS5. Stream reuse still matches fresh addon results instead of storing signed URLs or headers.
 Layout Back returns to experience selection on PS5.

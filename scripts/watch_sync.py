@@ -87,8 +87,8 @@ export function normalizeContinueWatchingItem(item) {""",
     )
     return _replace_exact(
         source,
-        """    season: Number.isFinite(Number(item.season)) ? Number(item.season) : null,
-    episode: Number.isFinite(Number(item.episode)) ? Number(item.episode) : null,""",
+        """    season: item.season != null && item.season !== "" && Number.isFinite(Number(item.season)) ? Number(item.season) : null,
+    episode: item.episode != null && item.episode !== "" && Number.isFinite(Number(item.episode)) ? Number(item.episode) : null,""",
         """    season: toOptionalContinueWatchingInt(item.season),
     episode: toOptionalContinueWatchingInt(item.episode),""",
         "homeScreenHelpers-09 season/episode",
@@ -104,7 +104,23 @@ def patch_home_hero_watched_source(source):
       if (!contentId) {
         return false;
       }
-      return Boolean((this.watchedItems || []).some((entry) => watchedItemsShareIdentity(entry, item)));
+      const hasEpisode = item?.season != null && item?.episode != null;
+      const targetSeason = hasEpisode ? Number(item.season) : null;
+      const targetEpisode = hasEpisode ? Number(item.episode) : null;
+      return Boolean(
+        (this.watchedItems || []).some((entry) => {
+          if (!watchedItemsShareIdentity(entry, item)) {
+            return false;
+          }
+          if (hasEpisode) {
+            if (entry?.season == null || entry?.episode == null) {
+              return false;
+            }
+            return Number(entry.season) === targetSeason && Number(entry.episode) === targetEpisode;
+          }
+          return entry?.season == null && entry?.episode == null;
+        })
+      );
     },""",
         """    isContinueWatchingItemWatched(item) {
       const contentId = String(item?.contentId || "");
@@ -500,7 +516,7 @@ function matchesProgressTarget(item = {}, contentId, videoId = null, target = nu
     )
     source = _replace_exact(
         source,
-        "  async getProgressByContentId(contentId) {",
+        "  async getResumeByContentIds(contentIds, target = {}) {",
         """  async flushCloudSync(profileId = activeProfileId()) {
     return runWatchProgressCloudPush(profileId, watchProgressSyncGeneration);
   }
@@ -595,7 +611,7 @@ function matchesProgressTarget(item = {}, contentId, videoId = null, target = nu
     return true;
   }
 
-  async getProgressByContentId(contentId) {""",
+  async getResumeByContentIds(contentIds, target = {}) {""",
         "watchProgressRepository markStoredProgressWatched",
     )
     return _replace_exact(
@@ -604,6 +620,13 @@ function matchesProgressTarget(item = {}, contentId, videoId = null, target = nu
     const pid = activeProfileId();
     if (selectedContinueWatchingSource() === WatchProgressSource.MDBLIST)
       await MdbListTracking.clearProgress(contentId, videoId);
+    if (
+      selectedContinueWatchingSource() === WatchProgressSource.TRAKT &&
+      TraktAuthStore.isAuthenticated()
+    )
+      await removeTraktPlayback(pid, contentId, videoId).catch((error) =>
+        console.warn("Trakt playback removal failed", error)
+      );
     if (activeProfileId() !== pid) return;
     const removedItems = WatchProgressStore.listForProfile(pid).filter((item) =>
       matchesProgressTarget(item, contentId, videoId)
@@ -620,6 +643,7 @@ function matchesProgressTarget(item = {}, contentId, videoId = null, target = nu
     // Android removeProgress() -> refreshNow(): force the next reconciliation.
     requestTraktRefreshAfterWatchAction();
     invalidateContinueWatchingDisplaySnapshot();
+    notifyLibraryStatusInputsChanged(pid);
     queueWatchProgressCloudSync(pid);
   }""",
         """  async removeProgress(contentId, videoId = null, options = {}) {
@@ -627,6 +651,13 @@ function matchesProgressTarget(item = {}, contentId, videoId = null, target = nu
     const opts = options && typeof options === "object" ? options : {};
     if (selectedContinueWatchingSource() === WatchProgressSource.MDBLIST)
       await MdbListTracking.clearProgress(contentId, videoId);
+    if (
+      selectedContinueWatchingSource() === WatchProgressSource.TRAKT &&
+      TraktAuthStore.isAuthenticated()
+    )
+      await removeTraktPlayback(pid, contentId, videoId).catch((error) =>
+        console.warn("Trakt playback removal failed", error)
+      );
     if (activeProfileId() !== pid) return;
     const removedItems = WatchProgressStore.listForProfile(pid).filter((item) =>
       matchesProgressTarget(item, contentId, videoId, opts)
@@ -643,6 +674,7 @@ function matchesProgressTarget(item = {}, contentId, videoId = null, target = nu
     // Android removeProgress() -> refreshNow(): force the next reconciliation.
     requestTraktRefreshAfterWatchAction();
     invalidateContinueWatchingDisplaySnapshot();
+    notifyLibraryStatusInputsChanged(pid);
     globalThis.__nuvioFlushStorage?.();
     if (opts.syncNow === true) {
       await this.flushCloudSync(pid);
@@ -679,7 +711,7 @@ def patch_home_toggle_watched_source(source):
 
     source = _replace_exact(
         source,
-        "  return {\n    async toggleContinueWatchingWatched(item) {",
+        "  return {\n    async toggleContinueWatchingWatched(item, { prune = true } = {}) {",
         """  const flushContinueWatchingWatchedSync = async () => {
     globalThis.__nuvioFlushStorage?.();
     let timeoutId = null;
@@ -704,7 +736,7 @@ def patch_home_toggle_watched_source(source):
   const applyContinueWatchingMarkWatched = async (
     screen,
     normalized,
-    { ensureWatchedItem = true } = {}
+    { ensureWatchedItem = true, prune = true } = {}
   ) => {
     const contentType = normalized.type || "movie";
     const targetSeason = normalized.season ?? null;
@@ -751,7 +783,9 @@ def patch_home_toggle_watched_source(source):
     await flushContinueWatchingWatchedSync();
     screen.watchedItems = await watchedItemsRepository.getAll(2000).catch(() => screen.watchedItems);
     screen.watchedTitleIds = buildWatchedTitleIdSet(screen.watchedItems);
-    screen.pruneContinueWatchingItem(normalized);
+    if (prune !== false) {
+      screen.pruneContinueWatchingItem(normalized);
+    }
     if (isSeriesTypeForContinueWatching(contentType)) {
       void watchedSeriesReconciliationService
         .reconcile(normalized.contentId, contentType)
@@ -771,12 +805,12 @@ def patch_home_toggle_watched_source(source):
   };
 
   return {
-    async toggleContinueWatchingWatched(item) {""",
+    async toggleContinueWatchingWatched(item, { prune = true } = {}) {""",
         "homeScreenMethods-09 return block",
     )
-    return _replace_exact(
+    source = _replace_exact(
         source,
-        """    async toggleContinueWatchingWatched(item) {
+        """    async toggleContinueWatchingWatched(item, { prune = true } = {}) {
       const normalized = normalizeContinueWatchingItem(item);
       if (!normalized?.contentId) {
         return false;
@@ -800,6 +834,28 @@ def patch_home_toggle_watched_source(source):
         this.watchedTitleIds = buildWatchedTitleIdSet(this.watchedItems);
         return true;
       }
+      let optimisticRun = null;
+      let previousOptimisticRun = null;
+      if (isSeriesTypeForContinueWatching(normalized.type)) {
+        try {
+          const accountRuns = SimklSyncService.getAccountRewatchRuns();
+          const optimisticRuns = SimklSyncService.getOptimisticRewatchRuns();
+          optimisticRun = optimisticRewatchRunForContinueWatchingItem(normalized, accountRuns, optimisticRuns);
+          if (optimisticRun) {
+            previousOptimisticRun = optimisticRuns.find((run) => run?.contentId === optimisticRun.contentId) || null;
+            SimklSyncService.setOptimisticRewatchRun(optimisticRun);
+          }
+        } catch (_) {
+          optimisticRun = null;
+        }
+      }
+      const restoreOptimisticRun = () => {
+        if (!optimisticRun) return;
+        try {
+          if (previousOptimisticRun) SimklSyncService.setOptimisticRewatchRun(previousOptimisticRun);
+          else SimklSyncService.clearOptimisticRewatchRun(undefined, optimisticRun.contentId);
+        } catch (_) {}
+      };
       if (
         (await watchedItemsRepository.mark({
           contentId: normalized.contentId,
@@ -813,8 +869,10 @@ def patch_home_toggle_watched_source(source):
           title: normalized.title || normalized.contentId || "Untitled",
           watchedAt: Date.now()
         })) === false
-      )
+      ) {
+        restoreOptimisticRun();
         return false;
+      }
       await watchProgressRepository.saveProgress({
         contentId: normalized.contentId,
         imdbId: normalized.imdbId || null,
@@ -830,22 +888,13 @@ def patch_home_toggle_watched_source(source):
       });
       this.watchedItems = await watchedItemsRepository.getAll(2000).catch(() => this.watchedItems);
       this.watchedTitleIds = buildWatchedTitleIdSet(this.watchedItems);
-      this.pruneContinueWatchingItem(normalized);
+      if (prune !== false) {
+        this.pruneContinueWatchingItem(normalized);
+      }
       return true;
     },
-    async markContinueWatchingItemWatched(item) {
-      const normalized = normalizeContinueWatchingItem(item);
-      if (!normalized?.contentId) {
-        return false;
-      }
-      if (this.isContinueWatchingItemWatched(normalized)) {
-        // Already watched: the menu action only has to drop the row.
-        this.pruneContinueWatchingItem(normalized);
-        return true;
-      }
-      return this.toggleContinueWatchingWatched(normalized);
-    },""",
-        """    async toggleContinueWatchingWatched(item) {
+    async removeContinueWatchingItem(item, { prune = true } = {}) {""",
+        """    async toggleContinueWatchingWatched(item, { prune = true } = {}) {
       const normalized = normalizeContinueWatchingItem(item);
       if (!normalized?.contentId) {
         return false;
@@ -882,7 +931,31 @@ def patch_home_toggle_watched_source(source):
         this.watchedTitleIds = buildWatchedTitleIdSet(this.watchedItems);
         return true;
       }
-      return applyContinueWatchingMarkWatched(this, normalized, { ensureWatchedItem: true });
+      let optimisticRun = null;
+      let previousOptimisticRun = null;
+      if (isSeriesTypeForContinueWatching(normalized.type)) {
+        try {
+          const accountRuns = SimklSyncService.getAccountRewatchRuns();
+          const optimisticRuns = SimklSyncService.getOptimisticRewatchRuns();
+          optimisticRun = optimisticRewatchRunForContinueWatchingItem(normalized, accountRuns, optimisticRuns);
+          if (optimisticRun) {
+            previousOptimisticRun = optimisticRuns.find((run) => run?.contentId === optimisticRun.contentId) || null;
+            SimklSyncService.setOptimisticRewatchRun(optimisticRun);
+          }
+        } catch (_) {
+          optimisticRun = null;
+        }
+      }
+      const restoreOptimisticRun = () => {
+        if (!optimisticRun) return;
+        try {
+          if (previousOptimisticRun) SimklSyncService.setOptimisticRewatchRun(previousOptimisticRun);
+          else SimklSyncService.clearOptimisticRewatchRun(undefined, optimisticRun.contentId);
+        } catch (_) {}
+      };
+      const marked = await applyContinueWatchingMarkWatched(this, normalized, { ensureWatchedItem: true, prune });
+      if (!marked) restoreOptimisticRun();
+      return marked;
     },
     async markContinueWatchingItemWatched(item) {
       const normalized = normalizeContinueWatchingItem(item);
@@ -892,8 +965,58 @@ def patch_home_toggle_watched_source(source):
       return applyContinueWatchingMarkWatched(this, normalized, {
         ensureWatchedItem: !this.isContinueWatchingItemWatched(normalized)
       });
-    },""",
+    },
+    async removeContinueWatchingItem(item, { prune = true } = {}) {""",
         "homeScreenMethods-09 toggle/mark Continue Watching",
+    )
+    return _replace_exact(
+        source,
+        """          if (normalized?.contentId) {
+            try {
+              await watchProgressRepository.saveProgress({
+                contentId: normalized.contentId,
+                imdbId: normalized.imdbId || null,
+                tmdbId: normalized.tmdbId || null,
+                traktId: normalized.traktId || null,
+                contentType: normalized.type || "movie",
+                videoId: normalized.videoId || null,
+                season: normalized.season ?? null,
+                episode: normalized.episode ?? null,
+                positionMs: 100,
+                durationMs: 100,
+                updatedAt: Date.now()
+              });
+            } catch (error) {
+              console.warn("Failed to save completed watch progress for already-watched item", error);
+            }
+          }""",
+        """          if (normalized?.contentId) {
+            try {
+              await watchProgressRepository.markStoredProgressWatched(
+                normalized.contentId,
+                normalized.videoId || null,
+                {
+                  contentType: normalized.type || "movie",
+                  season: normalized.season ?? null,
+                  episode: normalized.episode ?? null,
+                  imdbId: normalized.imdbId || null,
+                  tmdbId: normalized.tmdbId || null,
+                  traktId: normalized.traktId || null,
+                  title: normalized.title || normalized.contentId || "Untitled",
+                  poster: normalized.poster || null,
+                  background: normalized.backdrop || normalized.background || null,
+                  logo: normalized.logo || null,
+                  durationMs: normalized.durationMs,
+                  createIfMissing: true,
+                  syncRemote: false
+                }
+              );
+              await flushContinueWatchingWatchedSync();
+            } catch (error) {
+              console.warn("Failed to save completed watch progress for already-watched item", error);
+            }
+          }""",
+        "homeScreenMethods-09 already-watched progress",
     )
 
 

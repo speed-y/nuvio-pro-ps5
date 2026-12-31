@@ -215,15 +215,15 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
      pending[2]([{url:'https://subs.invalid/new.srt'}]);await changed;
      assert.equal(screen.subtitles[0].url,'https://subs.invalid/new.srt');
    }
-   // Actual remount resets the ordinary token. Before adaptation both
-   // requests become token 1, so the old mount can overwrite the new list.
+   // 1.10.1 remount increments subtitleLoadToken instead of resetting it to 0.
+   // A late result from the previous mount must not replace the new list.
    const base=pending.length;
    vm.runInContext('(function(){'+data.remount+'}).call(screen)',ctx);
    const oldMount=screen.loadSubtitles();
    vm.runInContext('(function(){'+data.remount+'}).call(screen)',ctx);
    const newMount=screen.loadSubtitles();assert.notEqual(oldMount,newMount);
    pending[base]([{url:'https://subs.invalid/old-mount.srt'}]);await oldMount;
-   assert.equal(screen.subtitles.length,adapted?0:1);
+   assert.equal(screen.subtitles.length,0);
    pending[base+1]([{url:'https://subs.invalid/new-mount.srt'}]);await newMount;
    assert.equal(screen.subtitles[0].url,'https://subs.invalid/new-mount.srt');
    assert.equal(await ctx.__nuvioSendSubtitles('session-one'),false);

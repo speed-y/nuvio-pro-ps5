@@ -238,7 +238,7 @@ if (mode === "baseline") {
   };
   const screen = s1.makeHomeScreen([item]);
   screen.watchedItems = await s1.watchedItemsRepository.getAll(2000);
-  await screen.markContinueWatchingItemWatched(item);
+  await screen.toggleContinueWatchingWatched(item);
   const pushRpcs = env.cloud.rpcCalls.filter(
     (c) => c.name === "sync_push_watched_items" || c.name === "sync_push_watch_progress"
   );
@@ -479,6 +479,25 @@ def _stage_frontend_tree(root_dir, apply_patch):
     nv = Path(root_dir) / pin["directory"]
     if apply_patch:
         watch_sync.patch_frontend(nv)
+    # 1.10.1 packs profile envelopes with pako. The host test keeps that
+    # module local so the staged tree does not need a full npm install.
+    pako = nv / "node_modules" / "pako"
+    pako.mkdir(parents=True)
+    (pako / "package.json").write_text(
+        '{"name":"pako","type":"module","exports":"./index.js"}\n'
+    )
+    (pako / "index.js").write_text(
+        'import { deflateSync, inflateSync } from "node:zlib";\n'
+        "export function deflate(input) {\n"
+        '  const bytes = typeof input === "string" ? Buffer.from(input) : Buffer.from(input);\n'
+        "  return deflateSync(bytes);\n"
+        "}\n"
+        "export function inflate(input, options) {\n"
+        "  const bytes = inflateSync(Buffer.from(input));\n"
+        '  return options?.to === "string" ? bytes.toString("utf8") : bytes;\n'
+        "}\n"
+        "export default { deflate, inflate };\n"
+    )
 
     # Replace only external IO, network, auth and UI context boundaries.
     (nv / "js/core/storage/localStore.js").write_text(
@@ -571,6 +590,9 @@ class ContinueWatchingSyncTests(unittest.TestCase):
             self.assertIn("toOptionalContinueWatchingInt", (
                 nv / "js/ui/screens/home/homeScreenHelpers-09-normalize-continue-watching-item.js"
             ).read_text())
+            menu = (nv / "js/ui/screens/home/homeScreenMethods-09-toggle-continue-watching-watched.js").read_text()
+            self.assertNotIn("positionMs: 100", menu)
+            self.assertIn("Failed to save completed watch progress for already-watched item", menu)
 
     def test_continue_watching_mark_watched_syncs_and_survives_reopen(self):
         node = shutil.which("node")
