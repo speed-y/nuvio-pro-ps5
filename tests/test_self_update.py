@@ -439,6 +439,9 @@ class SelfUpdateHelperTests(unittest.TestCase):
                         loader_err.append('helper ELF bytes mismatch')
                         return
                     # Emulate self-updater.elf opening rendezvous and sending HELLO <nonce>.
+                    if (rend_path.stat().st_mode & 0o777) != 0o777:
+                        loader_err.append('rendezvous mode is not 0777')
+                        return
                     port_s, nonce = rend_path.read_text().strip().split()
                     rend_path.unlink(missing_ok=True)
                     r_sock = socket.create_connection(('127.0.0.1', int(port_s)), timeout=5)
@@ -503,6 +506,7 @@ class SelfUpdateHelperTests(unittest.TestCase):
 #define SELF_UPDATE_HELPER_PATH "{helper_bin}"
 #define SELF_UPDATE_PARAM_PATH "{param_path}"
 #define SELF_UPDATE_RENDEZVOUS_PATH "{rend_path}"
+#define SELF_UPDATE_LOADER_WAIT_MS 400
 #define SELF_UPDATE_MIN_BYTES 16u
 #include "ps5-self-update.c"
 
@@ -583,6 +587,231 @@ int main(void) {{
             self.assertEqual(loader_err, [])
             self.assertEqual(helper_rc, [0])
             self.assertEqual((installed / 'eboot.bin').read_bytes(), b'NEW-EBOOT-VIA-RENDEZVOUS')
+
+    def test_in_app_worker_keeps_size_bounded_loader_connection(self):
+        """A section-bounded loader keeps the launch socket, as ProsperoStore does."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            helper_bin = root / 'fake-self-updater.elf'
+            helper_bytes = b'\x7fELF' + b'Y' * 256
+            helper_bin.write_bytes(helper_bytes)
+            param_path = root / 'param.json'
+            param_path.write_text(make_param(content_version='01.000.015'))
+            rend_path = root / 'self-update.rendezvous'
+
+            hb = root / 'homebrew'
+            installed = hb / 'PPSA99996'
+            (installed / 'sce_sys').mkdir(parents=True)
+            (installed / 'eboot.bin').write_bytes(b'OLD-EBOOT')
+            (installed / 'sce_sys/param.json').write_text(make_param(content_version='01.000.015'))
+            sandboxes = root / 'sandbox'
+            sandboxes.mkdir()
+
+            zpath = root / 'PPSA99996.zip'
+            build_zip(zpath, [
+                ('PPSA99996/eboot.bin', b'NEW-EBOOT-VIA-LOADER'),
+                ('PPSA99996/sce_sys/param.json', make_param(content_version='01.000.016').encode()),
+            ])
+            raw = zpath.read_bytes()
+            sha = hashlib.sha256(raw).hexdigest()
+
+            loader_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            loader_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            loader_srv.bind(('127.0.0.1', 0))
+            loader_srv.listen(1)
+            loader_port = loader_srv.getsockname()[1]
+
+            loader_err = []
+            helper_rc = []
+
+            def run_size_loader():
+                try:
+                    loader_srv.settimeout(10)
+                    c, _ = loader_srv.accept()
+                    received = bytearray()
+                    while len(received) < len(helper_bytes):
+                        chunk = c.recv(len(helper_bytes) - len(received))
+                        if not chunk:
+                            loader_err.append('loader connection closed before the helper ELF finished')
+                            return
+                        received.extend(chunk)
+                    if bytes(received) != helper_bytes:
+                        loader_err.append('helper ELF bytes mismatch')
+                        return
+                    c.settimeout(0.2)
+                    try:
+                        extra = c.recv(1)
+                    except socket.timeout:
+                        extra = None
+                    if extra:
+                        loader_err.append('protocol bytes arrived before the helper banner')
+                        return
+                    if rend_path.exists():
+                        loader_err.append('rendezvous file written before the loader channel was chosen')
+                        return
+                    c.settimeout(10)
+                    c.sendall(b'PSU1-LOADER\n')
+
+                    proxy_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    proxy_srv.bind(('127.0.0.1', 0))
+                    proxy_srv.listen(1)
+                    pport = proxy_srv.getsockname()[1]
+                    notify = root / 'note.txt'
+                    hp = subprocess.Popen([
+                        str(self.bin), str(pport), str(hb), '', str(root), '',
+                        str(sandboxes), '', str(notify),
+                    ])
+                    pconn, _ = proxy_srv.accept()
+                    proxy_srv.close()
+
+                    def pump(src, dst):
+                        try:
+                            while True:
+                                b = src.recv(8192)
+                                if not b:
+                                    break
+                                dst.sendall(b)
+                        except OSError:
+                            pass
+                        finally:
+                            try:
+                                dst.shutdown(socket.SHUT_WR)
+                            except OSError:
+                                pass
+
+                    t1 = threading.Thread(target=pump, args=(c, pconn))
+                    t2 = threading.Thread(target=pump, args=(pconn, c))
+                    t1.start()
+                    t2.start()
+                    t1.join(timeout=10)
+                    t2.join(timeout=10)
+                    c.close()
+                    pconn.close()
+                    helper_rc.append(hp.wait(timeout=10))
+                except Exception as exc:
+                    loader_err.append(str(exc))
+                finally:
+                    loader_srv.close()
+
+            lt = threading.Thread(target=run_size_loader)
+            lt.start()
+
+            cjson_c = root / 'cJSON.c'
+            cjson_h = root / 'cJSON.h'
+            cjson_c.write_text(source_file('addons/src/cJSON.c'))
+            cjson_h.write_text(source_file('addons/include/cJSON.h'))
+
+            worker_c = root / 'worker_test.c'
+            worker_c.write_text(f'''
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#define SELF_UPDATE_HOST_TEST
+#define SELF_UPDATE_LOADER_PORT {loader_port}
+#define SELF_UPDATE_HELPER_PATH "{helper_bin}"
+#define SELF_UPDATE_PARAM_PATH "{param_path}"
+#define SELF_UPDATE_RENDEZVOUS_PATH "{rend_path}"
+#define SELF_UPDATE_LOADER_WAIT_MS 2000
+#define SELF_UPDATE_MIN_BYTES 16u
+#include "ps5-self-update.c"
+
+static const char *g_zip_path = "{zpath}";
+static int upd_host_download_to_helper(const char *url, upd_stream_t *st, char *err, size_t err_cap) {{
+    (void)url;
+    FILE *f = fopen(g_zip_path, "rb");
+    if (!f) {{ snprintf(err, err_cap, "no zip"); return -1; }}
+    uint8_t buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {{
+        int rc = upd_stream_chunk(st, buf, n);
+        if (rc != 0) {{ fclose(f); return rc; }}
+    }}
+    fclose(f);
+    return 0;
+}}
+
+int main(void) {{
+    char err[192] = {{0}};
+    const char *good = "{{\\"url\\":\\"https://github.com/speed-y/nuvio-pro-ps5/releases/download/v0.2.0-alpha.9/PPSA99996.zip\\",\\"sha256\\":\\"{sha}\\",\\"size\\":{len(raw)},\\"version\\":\\"v0.2.0-alpha.9\\"}}";
+    if (upd_start_request(good, strlen(good), err, sizeof err) != 200) {{
+        fprintf(stderr, "start failed: %s\\n", err);
+        return 11;
+    }}
+    for (int i = 0; i < 200; ++i) {{
+        pthread_mutex_lock(&s_upd_mx);
+        const char *p = s_upd_phase;
+        int act = s_upd_active;
+        char e[192]; snprintf(e, sizeof e, "%s", s_upd_error);
+        pthread_mutex_unlock(&s_upd_mx);
+        if (strcmp(p, "ready") == 0) break;
+        if (!act) {{ fprintf(stderr, "ended early: %s %s\\n", p, e); return 12; }}
+        struct timespec ts = {{0, 25000000L}}; nanosleep(&ts, NULL);
+    }}
+    char status_json[640];
+    upd_build_status_json(status_json, sizeof status_json);
+    if (!strstr(status_json, "\\"phase\\":\\"ready\\"")) return 15;
+    pthread_mutex_lock(&s_upd_mx);
+    if (strcmp(s_upd_phase, "ready") != 0) {{ pthread_mutex_unlock(&s_upd_mx); return 13; }}
+    s_upd_apply_req = 1;
+    pthread_mutex_unlock(&s_upd_mx);
+    for (int i = 0; i < 200; ++i) {{
+        pthread_mutex_lock(&s_upd_mx);
+        int ex = s_upd_exit_requested;
+        int act = s_upd_active;
+        pthread_mutex_unlock(&s_upd_mx);
+        if (ex && !act) return 0;
+        struct timespec ts = {{0, 25000000L}}; nanosleep(&ts, NULL);
+    }}
+    return 14;
+}}
+''')
+            worker_bin = root / 'worker_test'
+            compiler = shutil.which('gcc') or shutil.which('clang') or shutil.which('cc')
+            subprocess.run([
+                compiler, '-std=c11', '-O1', '-g', '-Wall', '-Wextra',
+                '-I', str(ROOT / 'scripts'),
+                '-I', str(root),
+                str(worker_c), str(cjson_c),
+                '-lcrypto', '-lpthread', '-o', str(worker_bin),
+            ], check=True)
+            res = subprocess.run([str(worker_bin)], capture_output=True, text=True, timeout=20)
+            lt.join(timeout=15)
+            self.assertEqual(res.returncode, 0, f'worker rc={res.returncode} stderr={res.stderr} loader_err={loader_err}')
+            self.assertEqual(loader_err, [])
+            self.assertEqual(helper_rc, [0])
+            self.assertFalse(rend_path.exists())
+            self.assertEqual((installed / 'eboot.bin').read_bytes(), b'NEW-EBOOT-VIA-LOADER')
+
+    def test_helper_uses_open_loader_stdin(self):
+        """The helper announces itself and keeps an open loader connection."""
+        compiler = shutil.which('gcc') or shutil.which('clang') or shutil.which('cc')
+        if not compiler:
+            self.skipTest('C compiler unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe = root / 'channel_probe'
+            subprocess.run([
+                compiler, '-std=c11', '-Wall', '-Wextra', '-Werror',
+                '-DSELF_UPDATE_LIBRARY', '-DSELF_UPDATE_CHANNEL_PROBE',
+                '-I', str(ROOT / 'scripts'),
+                str(ROOT / 'scripts/self_updater.c'), str(ROOT / 'vendor/sha256.c'),
+                '-lz', '-lpthread', '-o', str(probe),
+            ], check=True, timeout=30)
+
+            parent, child = socket.socketpair()
+            proc = subprocess.Popen([str(probe)], stdin=child, stdout=subprocess.PIPE)
+            child.close()
+            banner = proc.stdout.readline()
+            proc.stdout.close()
+            self.assertEqual(banner, b'PSU1-LOADER\n')
+            self.assertEqual(proc.wait(timeout=5), 0)
+            parent.close()
+
+            read_end, write_end = os.pipe()
+            os.close(write_end)
+            closed = subprocess.run([str(probe)], stdin=read_end, capture_output=True, timeout=5)
+            os.close(read_end)
+            self.assertEqual(closed.stdout, b'PSU1-LOADER\n')
+            self.assertEqual(closed.returncode, 2)
 
     def test_js_client_surfaces_post_apply_failure_and_idle_errors(self):
         node = shutil.which('node')
