@@ -21,7 +21,7 @@ class ReleaseCheckTests(unittest.TestCase):
             polish.patch_release_check(tree)
             service = (tree / 'js/core/update/appUpdateService.js').read_text()
             prompt = (tree / 'js/ui/components/appUpdatePrompt.js').read_text()
-            self.assertIn('speed-y/nuvio-pro-ps5/releases?per_page=30', service)
+            self.assertIn('speed-y/nuvio-pro-ps5/releases?per_page=100', service)
             self.assertNotIn('NuvioMedia', service)
             self.assertNotIn('NuvioTVSmart', service)
             self.assertIn("Download the newer Nuvio Pro package from this project's GitHub releases.", prompt)
@@ -74,6 +74,9 @@ if (fromPrevious.tag !== "0.2.0-alpha.8") throw new Error(fromPrevious.tag);
 if (fromPrevious.ps5Package !== null) throw new Error("release without digest should not expose ps5Package");
 if (!next.releaseUrl.includes("github.com/speed-y/nuvio-pro-ps5/releases/tag/")) throw new Error(next.releaseUrl);
 if (parseLatestRelease(releases[1]) !== null) throw new Error("pull-request tag was accepted");
+if (parseLatestRelease({ draft: false, tag_name: "pr-5", assets: [] }) !== null) {
+  throw new Error("numbered pull-request tag was accepted by the release check");
+}
 
 import { resolvePs5Installer } from "./js/core/update/ps5SelfUpdate.js";
 const calls = [];
@@ -122,5 +125,40 @@ if (!calls.some(([m, u]) => m === "POST" && u === "/evo/update/cancel")) throw n
 if (await resolvePs5Installer(next, { fetchImpl: fakeFetch, isPs5: false }) !== null) {
   throw new Error("non-PS5 runtime should not resolve PS5 installer");
 }
+''')
+            subprocess.run(['node', str(probe)], cwd=tree, check=True, timeout=20)
+
+    def test_pr_channel_follows_only_the_newest_pr_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = Path(directory)
+            shutil.copytree(FIXTURE / 'js', tree / 'js')
+            polish.patch_release_check(tree)
+            probe = tree / 'pr-probe.mjs'
+            probe.write_text(r'''
+globalThis.__NUVIO_PR__ = true;
+import { chooseNewestRelease, parsePrRelease } from "./js/core/update/appUpdateService.js";
+const releases = [
+  { draft: true, tag_name: "pr-9", html_url: "https://example.invalid/draft" },
+  { draft: false, prerelease: true, tag_name: "v0.4.0-beta.1", name: "Nuvio Pro v0.4.0-beta.1",
+    html_url: "https://github.com/speed-y/nuvio-pro-ps5/releases/tag/v0.4.0-beta.1",
+    assets: [{ name: "PPSA99996.zip", size: 10,
+      digest: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      browser_download_url: "https://github.com/speed-y/nuvio-pro-ps5/releases/download/v0.4.0-beta.1/PPSA99996.zip" }] },
+  { draft: false, prerelease: true, tag_name: "pr-4", name: "PR build 4",
+    html_url: "https://github.com/speed-y/nuvio-pro-ps5/releases/tag/pr-4",
+    assets: [{ name: "PPSA99995.zip", size: 20,
+      digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      browser_download_url: "https://github.com/speed-y/nuvio-pro-ps5/releases/download/pr-4/PPSA99995.zip" }] },
+  { draft: false, prerelease: true, tag_name: "pr-6", name: "PR build 6",
+    html_url: "https://github.com/speed-y/nuvio-pro-ps5/releases/tag/pr-6",
+    assets: [{ name: "PPSA99995.zip", size: 30,
+      digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      browser_download_url: "https://github.com/speed-y/nuvio-pro-ps5/releases/download/pr-6/PPSA99995.zip" }] }
+];
+if (chooseNewestRelease(releases, "0.4.0-beta.1-pr.6") !== null) throw new Error("current PR build prompted");
+const next = chooseNewestRelease(releases, "0.4.0-beta.1-pr.4");
+if (!next || next.tag !== "pr-6") throw new Error(next && next.tag);
+if (!next.ps5Package || !next.ps5Package.url.endsWith("/PPSA99995.zip")) throw new Error("PR package missing");
+if (parsePrRelease(releases[1]) !== null) throw new Error("release tag was accepted by the PR check");
 ''')
             subprocess.run(['node', str(probe)], cwd=tree, check=True, timeout=20)

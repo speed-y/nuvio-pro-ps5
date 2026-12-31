@@ -1065,7 +1065,7 @@ def patch_release_check(nuvio):
     service = nuvio/'js/core/update/appUpdateService.js'
     replace(service,
         'const LATEST_RELEASE_URL = "https://api.github.com/repos/NuvioMedia/NuvioTVSmart/releases/latest";',
-        'const LATEST_RELEASE_URL = "https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases?per_page=30";')
+        'const LATEST_RELEASE_URL = "https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases?per_page=100";')
     replace(service, '''export function isRemoteAppVersionNewer(remote, local) {
   const remoteParts = parseAppVersionParts(remote);
   const localParts = parseAppVersionParts(local);
@@ -1206,7 +1206,63 @@ export function parseLatestRelease(release) {
   };
 }
 
+const PR_RELEASE_TAG = /^pr-(\\d+)$/;
+
+function prBuildNumber(version) {
+  const match = String(version || "").match(/-pr\\.(\\d+)$/);
+  return match ? Number(match[1]) : 0;
+}
+
+export function parsePrRelease(release) {
+  if (!release || release.draft) {
+    return null;
+  }
+  const raw = releaseTag(release);
+  const match = raw.match(PR_RELEASE_TAG);
+  if (!match) {
+    return null;
+  }
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+  const storeZip = assets.find((item) => item && item.name === "PPSA99995.zip");
+  const releaseUrl = String(release.html_url || "").trim()
+    || "https://github.com/speed-y/nuvio-pro-ps5/releases";
+  const storeDigest = String(storeZip && storeZip.digest || "").trim().match(/^sha256:([0-9a-f]{64})$/i);
+  const storeUrl = String(storeZip && storeZip.browser_download_url || "").trim();
+  const storeSize = Number(storeZip && storeZip.size);
+  const ps5Package = storeZip && storeUrl && storeDigest && Number.isFinite(storeSize) && storeSize > 0
+    ? { url: storeUrl, sha256: storeDigest[1].toLowerCase(), size: Math.round(storeSize) }
+    : null;
+  return {
+    tag: raw,
+    build: Number(match[1]),
+    title: String(release.name || raw).trim() || raw,
+    notes: String(release.body || "").trim(),
+    releaseUrl,
+    downloadUrl: storeUrl || releaseUrl,
+    ps5Package
+  };
+}
+
+export function chooseNewestPrRelease(releases, currentVersion) {
+  const list = Array.isArray(releases) ? releases : releases ? [releases] : [];
+  const local = prBuildNumber(currentVersion);
+  let best = null;
+  for (const release of list) {
+    const parsed = parsePrRelease(release);
+    if (!parsed || parsed.build <= local) {
+      continue;
+    }
+    if (!best || parsed.build > best.build) {
+      best = parsed;
+    }
+  }
+  return best;
+}
+
 export function chooseNewestRelease(releases, currentVersion) {
+  if (globalThis.__NUVIO_PR__) {
+    return chooseNewestPrRelease(releases, currentVersion);
+  }
   const list = Array.isArray(releases) ? releases : releases ? [releases] : [];
   let best = null;
   for (const release of list) {

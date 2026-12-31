@@ -85,6 +85,15 @@ jobs:
       - name: Check
         if: inputs.run-checks
         run: make check
+      - name: Select the pull-request channel
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build="$(python3 scripts/next_pr_build.py)"
+          echo "NUVIO_CHANNEL=pr" >> "$GITHUB_ENV"
+          echo "NUVIO_PR_BUILD=$build" >> "$GITHUB_ENV"
+          echo "PR build $build"
       - name: Build
         run: make build
       - name: Package exact candidate
@@ -99,7 +108,8 @@ jobs:
           elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
             tag="$GITHUB_REF_NAME"
           elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            tag="pr-${PR_NUMBER}-${GITHUB_SHA:0:12}"
+            test -n "$NUVIO_PR_BUILD"
+            tag="pr-${NUVIO_PR_BUILD}"
           fi
           python3 scripts/package_release.py --repo "$GITHUB_REPOSITORY" --tag "$tag"
           (cd release && shasum -a 256 --check SHA256SUMS)

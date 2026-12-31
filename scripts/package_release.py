@@ -11,8 +11,9 @@ import json
 import shutil
 import zipfile
 import subprocess
-from build import ROOT, WORK, TITLE, digest
+from build import ROOT, WORK, digest
 from elfcheck import validate
+import channel
 
 # Short descriptions for the PS5 Payload Manager source file.
 HELPER_INFO = {
@@ -21,7 +22,7 @@ HELPER_INFO = {
     'promote.elf': ('Nuvio Pro permission promote',
         'One-time helper that grants the Nuvio Pro title its network privileges.'),
     'control-1.elf': ('Nuvio Pro register title',
-        'Registers /data/homebrew/PPSA99996 with ShadowMount.'),
+        'Registers the installed Nuvio Pro folder title with ShadowMount.'),
     'control-2.elf': ('Nuvio Pro title information',
         'Reports whether the Nuvio Pro folder title is installed and mounted.'),
     'control-3.elf': ('Nuvio Pro launch title',
@@ -55,6 +56,7 @@ def helper_inventory(receipt):
 
 def write_store_zip(receipt, dist, target):
     """The store artifact: a zip holding the <TITLEID>/ folder at its root."""
+    title = receipt['title_id']
     with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED) as z:
         for name, want in receipt['files'].items():
             rel = PurePosixPath(name)
@@ -64,7 +66,7 @@ def write_store_zip(receipt, dist, target):
             if digest(path) != want:
                 raise RuntimeError('App receipt mismatch: ' + name)
             validate_link(path)
-            z.write(path, f'{TITLE}/{name}')
+            z.write(path, f'{title}/{name}')
 
 
 def validate_link(path):
@@ -74,6 +76,7 @@ def validate_link(path):
 
 
 def write_full_zip(receipt, dist, target, helpers):
+    title = receipt['title_id']
     inventory = []
     for name, want in receipt['files'].items():
         rel = PurePosixPath(name)
@@ -83,7 +86,7 @@ def write_full_zip(receipt, dist, target, helpers):
         if digest(path) != want:
             raise RuntimeError('App receipt mismatch: ' + name)
         validate_link(path)
-        inventory.append((path, 'app/' + TITLE + '/' + name))
+        inventory.append((path, 'app/' + title + '/' + name))
     for name in helpers:
         inventory.append((WORK / name, 'helpers/' + name))
     ui = WORK / 'ui'
@@ -128,12 +131,13 @@ def main():
     ap.add_argument('--tag', default=None, help='Release tag used in payloads.json URLs (default v<VERSION>)')
     ap.add_argument('--repo', default='speed-y/nuvio-pro-ps5', help='Repository for asset URLs')
     args = ap.parse_args()
-    version = (ROOT / 'VERSION').read_text().strip()
+    receipt = json.loads((WORK / 'build.json').read_text())
+    version = receipt.get('version') or (ROOT / 'VERSION').read_text().strip()
     if any(c not in 'abcdefghijklmnopqrstuvwxyz0123456789.-' for c in version):
         raise RuntimeError('Invalid version')
     tag = args.tag or 'v' + version
-    receipt = json.loads((WORK / 'build.json').read_text())
-    if receipt['title_id'] != TITLE:
+    title = receipt['title_id']
+    if title not in (channel.RELEASE_TITLE, channel.PR_TITLE):
         raise RuntimeError('Wrong title')
     if receipt.get('diagnostic_mode'):
         raise RuntimeError('Diagnostic builds cannot be packaged as releases')
@@ -143,14 +147,14 @@ def main():
     if single_install and not receipt.get('automatic_bootstrap'):
         raise RuntimeError('Title-local releases require embedded promotion')
     pin = next(p for p in json.loads((ROOT / 'deps.lock').read_text())['artifacts'] if p['id'] == 'evo-player-nuvio-source')
-    dist = WORK / pin['directory'] / 'output/app' / TITLE
+    dist = WORK / pin['directory'] / 'output/app' / title
     helpers = helper_inventory(receipt)
     out = ROOT / 'release'
     if out.exists():
         shutil.rmtree(out)
     out.mkdir()
     assets = []
-    store = out / (TITLE + '.zip')
+    store = out / (title + '.zip')
     write_store_zip(receipt, dist, store)
     assets.append(store)
     full = out / f'nuvio-pro-ps5-{version}.zip'

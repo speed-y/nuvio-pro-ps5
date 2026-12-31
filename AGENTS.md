@@ -10,6 +10,7 @@ Do not assume Linux, a replacement OS or hypervisor access.
 Source inspection and compilation do not establish console execution.
 
 Keep the fork's title identity PPSA99996. Historical upstream builds use PPSA99997.
+Pull-request builds use PPSA99995, a `-pr` version suffix, and `/data/nuvio-pr`.
 Keep persistent console writes under /data.
 Require an explicit console address.
 Do not scan for a console.
