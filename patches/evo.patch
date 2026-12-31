@@ -3965,7 +3965,7 @@
 -  "contentId": "UP9000-PPSA99039_00-EVOPLAYER0000000",
 -  "contentVersion": "01.013.050",
 +  "contentId": "UP9000-PPSA99996_00-NUVIOPS500000000",
-+  "contentVersion": "01.000.017",
++  "contentVersion": "01.000.018",
    "downloadDataSize": 256,
    "gameIntent": {
      "permittedIntents": [
@@ -4557,7 +4557,7 @@
  "setInterval(addClose,2000);"
  "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',addClose);else addClose();"
  "})();";
-@@ -785,17 +850,1893 @@
+@@ -785,17 +850,1931 @@
          snprintf(out, cap, "%s", in);
  }
  
@@ -5497,11 +5497,13 @@
 +/* Included in evo_webui.c. Native PS5 in-app self-update worker and endpoints.
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + *
-+ * Launches /app0/self-updater.elf through the loopback ELF loader (half-closing
-+ * the transfer so pre-v0.21 and newer loaders both start the payload), accepts
-+ * its one-time loopback rendezvous connection, streams the verified release ZIP
-+ * over PSU1 via FFmpeg's HTTPS client, and requests a clean GPU-drained app exit
-+ * once the helper confirms "applying".
++ * Sends /app0/self-updater.elf to the loopback ELF loader and keeps that
++ * connection open, the same way ProsperoStore talks to its helper. A
++ * section-bounded loader starts the helper and leaves the socket as stdin and
++ * stdout. If the helper does not announce itself, the transfer half-closes for
++ * loaders that read until EOF and the helper connects back through a one-time
++ * rendezvous file. The verified release ZIP then streams over PSU1, and the
++ * app requests a clean GPU-drained exit once the helper confirms "applying".
 + */
 +#include "ps5_self_update_protocol.h"
 +#include "cJSON.h"
@@ -5759,20 +5761,23 @@
 +    char *slash = strrchr(dir, '/');
 +    if (slash && slash != dir) {
 +        *slash = '\0';
-+        (void)mkdir(dir, 0755);
++        (void)mkdir(dir, 0777);
 +    }
 +    unlink(tmp);
-+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
++    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
 +    if (fd < 0) return 0;
 +    char line[96];
 +    int n = snprintf(line, sizeof line, "%u %s\n", (unsigned)port, nonce);
 +    int ok = n > 0 && write(fd, line, (size_t)n) == n && fsync(fd) == 0;
 +    ok = close(fd) == 0 && ok;
++    /* The helper runs outside the title sandbox. Mode 0777 avoids EACCES. */
++    ok = ok && chmod(tmp, 0777) == 0;
 +    ok = ok && rename(tmp, SELF_UPDATE_RENDEZVOUS_PATH) == 0;
 +    if (!ok) unlink(tmp);
 +    return ok;
 +}
 +
++/* Send the helper ELF and return the open loader socket, or -1. */
 +static int upd_send_helper_to_loader(void)
 +{
 +    int pfd = open(SELF_UPDATE_HELPER_PATH, O_RDONLY);
@@ -5820,17 +5825,28 @@
 +        }
 +    }
 +    close(pfd);
-+    if (ok) {
-+        /* Half-close so both pre-v0.21 (EOF-reading) and newer ELF loaders start the helper. */
-+        (void)shutdown(fd, SHUT_WR);
++    if (!ok) {
++        close(fd);
++        return -1;
 +    }
-+    close(fd);
-+    return ok ? 0 : -1;
++    /* Keep the socket open. A section-bounded loader hands it to the helper. */
++    return fd;
 +}
 +
-+static int upd_open_helper_channel(int *out_fd, char *err, size_t err_cap)
++static int upd_wait_loader_banner(int fd, char *err, size_t err_cap)
 +{
-+    *out_fd = -1;
++    char line[64];
++    int rc = upd_recv_line(fd, line, sizeof line, SELF_UPDATE_LOADER_WAIT_MS, 1);
++    if (rc == -2) {
++        snprintf(err, err_cap, "Cancelled");
++        return -2;
++    }
++    if (rc == 0 && strcmp(line, SELF_UPDATE_LOADER_BANNER) == 0) return 0;
++    return -1;
++}
++
++static int upd_rendezvous_channel(int loader_fd, char *err, size_t err_cap)
++{
 +    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
 +    if (lfd < 0) {
 +        snprintf(err, err_cap, "Could not open local update socket");
@@ -5859,12 +5875,8 @@
 +        snprintf(err, err_cap, "Could not prepare update helper handshake");
 +        return -1;
 +    }
-+    if (upd_send_helper_to_loader() != 0) {
-+        unlink(SELF_UPDATE_RENDEZVOUS_PATH);
-+        close(lfd);
-+        snprintf(err, err_cap, "No ELF loader answered on port %d", SELF_UPDATE_LOADER_PORT);
-+        return -1;
-+    }
++    /* Loaders that read until EOF start the helper only after this half-close. */
++    (void)shutdown(loader_fd, SHUT_WR);
 +
 +    int64_t deadline = upd_now_ms() + 15000;
 +    int cfd = -1;
@@ -5896,6 +5908,32 @@
 +        snprintf(err, err_cap, "The update helper did not connect back");
 +        return -1;
 +    }
++    return cfd;
++}
++
++static int upd_open_helper_channel(int *out_fd, char *err, size_t err_cap)
++{
++    *out_fd = -1;
++    unlink(SELF_UPDATE_RENDEZVOUS_PATH);
++    int loader_fd = upd_send_helper_to_loader();
++    if (loader_fd < 0) {
++        snprintf(err, err_cap, "No ELF loader answered on port %d", SELF_UPDATE_LOADER_PORT);
++        return -1;
++    }
++
++    int banner = upd_wait_loader_banner(loader_fd, err, err_cap);
++    if (banner == -2) {
++        close(loader_fd);
++        return -2;
++    }
++    if (banner == 0) {
++        *out_fd = loader_fd;
++        return 0;
++    }
++
++    int cfd = upd_rendezvous_channel(loader_fd, err, err_cap);
++    close(loader_fd);
++    if (cfd < 0) return strcmp(err, "Cancelled") == 0 ? -2 : -1;
 +    *out_fd = cfd;
 +    return 0;
 +}
@@ -6451,7 +6489,7 @@
          pthread_mutex_unlock(&s_mx);
          respond(fd, "204 No Content", "text/plain", "", 0);
      } else if (!strncmp(path, "/evo/log", 8)) {
-@@ -810,6 +2751,12 @@
+@@ -810,6 +2789,12 @@
          query_param(path, "url", raw, sizeof raw);
          query_param(path, "title", title, sizeof title);
          query_param(path, "return", ret, sizeof ret);
@@ -6464,7 +6502,7 @@
          to_upstream(raw, url, sizeof url);
          tlog("handoff: title='%s'", title);
          tlog("handoff: url=%.200s", url);
-@@ -818,6 +2765,14 @@
+@@ -818,6 +2803,14 @@
          snprintf(s_h_url, sizeof s_h_url, "%s", url);
          snprintf(s_h_title, sizeof s_h_title, "%s", title);
          snprintf(s_h_return, sizeof s_h_return, "%s", ret);
@@ -6479,7 +6517,7 @@
          s_handoff_ready = url[0] != 0;
          pthread_mutex_unlock(&s_mx);
          static const char body[] =
-@@ -829,20 +2784,87 @@
+@@ -829,20 +2822,87 @@
      }
  }
  
@@ -6573,7 +6611,7 @@
  
      if (!strcmp(method, "POST")) {
          char cl[32];
-@@ -858,52 +2880,51 @@
+@@ -858,52 +2918,51 @@
          memcpy(b, req + hl, have);
          while (have < (size_t)n) {
              ssize_t r = recv(fd, b + have, (size_t)n - have, 0);
@@ -6654,7 +6692,7 @@
      }
      free(b);
  }
-@@ -1209,13 +3230,31 @@
+@@ -1209,13 +3268,31 @@
      if (req && read_head(fd, req, cap, &got, &hl) == 0) {
          char method[16] = "", path[4096] = "";
          sscanf(req, "%15s %4095s", method, path);
@@ -6688,7 +6726,7 @@
              proxy_request(fd, req, got, hl, method, path);
      }
      free(req);
-@@ -1223,16 +3262,45 @@
+@@ -1223,16 +3300,45 @@
      return NULL;
  }
  
@@ -6736,7 +6774,7 @@
              break;
          }
          pthread_t t;
-@@ -1249,9 +3317,22 @@
+@@ -1249,9 +3355,22 @@
  
  static void server_start(void)
  {
@@ -6760,7 +6798,7 @@
      int one = 1;
      setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
      struct sockaddr_in a;
-@@ -1259,41 +3340,74 @@
+@@ -1259,41 +3378,74 @@
      a.sin_family = AF_INET;
      a.sin_port = htons((uint16_t)s_port);
      a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -6856,7 +6894,7 @@
      LOG("server: stopped");
  }
  
-@@ -1304,10 +3418,11 @@
+@@ -1304,10 +3456,11 @@
      int uid = pick_user();
      if (ensure_initialized() != 0) {
          LOG("NO-GO at Initialize");
@@ -6869,7 +6907,7 @@
      evo_mkdir(evo_data_path("webui"));
      char leaf[200];
      snprintf(leaf, sizeof leaf, "webui/%s_%d.json", s_up.enabled ? s_up.host : "local",
-@@ -1315,9 +3430,32 @@
+@@ -1315,9 +3468,32 @@
      pthread_mutex_lock(&s_store_mx);
      snprintf(s_store_path, sizeof s_store_path, "%s", evo_data_path(leaf));
      pthread_mutex_unlock(&s_store_mx);
@@ -6902,7 +6940,7 @@
      s_entry_failed = 0;
      s_handoff_ready = 0;
      pthread_mutex_unlock(&s_mx);
-@@ -1342,10 +3480,16 @@
+@@ -1342,10 +3518,16 @@
          s_param.header_y     = L->y;
          LOG("layout %s", L->name);
      }
@@ -6919,7 +6957,7 @@
          if (s_cycle && s_layout + 1 < LAYOUT_COUNT) {
              s_layout++;
              s_state = P_WAIT;
-@@ -1356,6 +3500,8 @@
+@@ -1356,6 +3538,8 @@
          s_state = P_OFF;
          return;
      }
@@ -6928,7 +6966,7 @@
      s_state = P_RUN;
      s_frames = 0;
      s_last_status = -1;
-@@ -1452,6 +3598,8 @@
+@@ -1452,6 +3636,8 @@
  {
      snprintf(s_error, sizeof s_error, "%s", msg);
      s_error_pending = 1;
@@ -6937,7 +6975,7 @@
  }
  
  int evo_webui_take_error(char *buf, size_t cap)
-@@ -1474,6 +3622,11 @@
+@@ -1474,6 +3660,11 @@
      snprintf(s_hook_profile, sizeof s_hook_profile, "%s", hook_profile ? hook_profile : "");
      if (s_preload_rc < 0) {
          LOG("open refused: the dialog module never loaded (0x%08x)", (unsigned)s_preload_rc);
@@ -6949,7 +6987,7 @@
          return -2;
      }
      memset(&s_up, 0, sizeof s_up);
-@@ -1505,7 +3658,9 @@
+@@ -1505,7 +3696,9 @@
          s_hook_profile[0] ? s_hook_profile : "media-server");
      s_error_pending = 0;
      s_check_rc = 0;
@@ -6960,7 +6998,7 @@
          s_check_rc = 1;                  /* nothing to reach: the page is in the app */
      } else {
          pthread_t t;
-@@ -1521,17 +3676,50 @@
+@@ -1521,17 +3714,50 @@
      return 0;
  }
  
@@ -7014,7 +7052,7 @@
      if (s_state != P_PLAYING) return;
      LOG("playback %s - reopening %s", played ? "ended" : "failed to start", s_reopen_url);
      s_state = P_WAIT;
-@@ -1558,6 +3746,20 @@
+@@ -1558,6 +3784,20 @@
      if (s_state == P_OFF) return;
  
      tlog_drain();
@@ -7035,7 +7073,7 @@
  
      switch (s_state) {
      case P_OFF:
-@@ -1601,6 +3803,12 @@
+@@ -1601,6 +3841,12 @@
              s_handoff_ready = 0;
              snprintf(s_play_url, sizeof s_play_url, "%s", s_h_url);
              snprintf(s_play_title, sizeof s_play_title, "%s", s_h_title);
@@ -7048,7 +7086,7 @@
              if (s_h_return[0])
                  snprintf(s_reopen_url, sizeof s_reopen_url, "%s", s_h_return);
          }
-@@ -1654,3 +3862,64 @@
+@@ -1654,3 +3900,64 @@
  #else
  typedef int evo_webui_not_built; /* keep the TU non-empty */
  #endif /* EVO_APP_MODULE */
