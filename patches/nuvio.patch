@@ -4,7 +4,7 @@
  {
    "id": "space.nuvio.webos",
 -  "version": "1.10.1",
-+  "version": "0.3.0-alpha.4",
++  "version": "0.4.0-beta.1",
    "vendor": "Nuvio Media",
    "type": "web",
    "main": "index.html",
@@ -3818,7 +3818,7 @@
    "private": true,
    "type": "module",
 -  "version": "1.10.1",
-+  "version": "0.3.0-alpha.4",
++  "version": "0.4.0-beta.1",
    "engines": {
      "node": "^22.22.3 || ^24.15.0 || >=26.0"
    },
