@@ -60,7 +60,7 @@ The browser UI uses Nuvio TV 1.10.1. EVO remains pinned to v0.13.5 with the exis
 Upstream 1.10.1 names the page Nuvio and bundles Material Icons with the UI.
 Playback settings include a shorter Essential page. The PS5 adapter adds Player settings and Speed test on both playback pages.
 Home can show a catalog when every required extra has a default. The PS5 adapter still hides only catalogs that require search.
-Skip lookup still queries IntroDB. It can also query AniSkip and Anime-Skip. The PS5 proxy still covers only IntroDB segment requests.
+Skip lookup queries IntroDB, AniSkip and Anime-Skip. The PS5 proxy fetches only those validated requests.
 Upstream can pack profile envelopes before it stores them. Unpacked values from earlier builds remain readable.
 PS5 adapters retain initial row-0 stream focus, skip browser OpenSubtitles range probes and defer preference writes until native playback succeeds.
 The adapters disable the stream-link cache on PS5. Stream reuse still matches fresh addon results instead of storing signed URLs or headers.
@@ -188,7 +188,7 @@ Storage failures or a damaged latest slot can require an older position. Console
 With an active Trakt account, return sync sends one Trakt stop scrobble from the reported position.
 This bridge does not implement live mid-playback Trakt or Simkl scrobbling.
 
-Before native handoff, Nuvio uses its existing IntroDB repository and playback identity to fetch intro, recap and credits intervals.
+Before native handoff, Nuvio uses its skip repository and playback identity to fetch intro, recap and credits intervals.
 Lookup respects the active profile's Skip Intro setting and has a four-second deadline.
 Failure or missing data starts playback without prompts. A changed route, selection or profile cancels the stale handoff.
 Only bounded timestamp records enter EVO. No metadata lookup runs during native playback.

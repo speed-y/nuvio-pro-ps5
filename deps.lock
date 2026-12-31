@@ -1,6 +1,6 @@
 {
   "manifest_version": 1,
-  "generated": "2026-12-08",
+  "generated": "2026-12-31",
   "description": "Pinned inputs for the experimental Nuvio PS5 integration; no implicit latest dependencies.",
   "checksum_policy": {
     "statement": "SHA-256 pins recorded locally from version-pinned downloads; not maintainer signatures.",

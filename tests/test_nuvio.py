@@ -1831,7 +1831,7 @@ int main() {
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
-static char result_status[64], result_body[1024];
+static char result_status[64], result_body[1024], result_request[1024];
 static int network_status=200;
 static void tlog(const char *format,...) { (void)format; }
 static int query_param(const char *path,const char *key,char *out,size_t cap) {
@@ -1846,19 +1846,38 @@ static void respond(int fd,const char *status,const char *type,const char *body,
 }
 static int evo_net_http_get_sync(const char *url,const char **h,int count,char **body,size_t *n,int *status) {
  (void)h;(void)count;*status=network_status;
+ snprintf(result_request,sizeof result_request,"%s",url);
  *body=strdup(url);*n=strlen(*body);return network_status==200?0:-8;
+}
+static int evo_net_http_post_sync(const char *url,const char *post,const char **h,int count,char **body,size_t *n,int *status) {
+ *status=network_status;
+ snprintf(result_request,sizeof result_request,"%s|%s|%s|%s",url,count>0&&h[0]?h[0]:"",count>1&&h[1]?h[1]:"",post?post:"");
+ *body=strdup(post?post:"");*n=strlen(*body);return network_status==200?0:-8;
 }
 ''' + emitted + r'''
 int main(void) {
  serve_evo(0,"/evo/skip-metadata?imdb_id=tt0108778&season=1&episode=14");
  assert(!strcmp(result_status,"200 OK"));
- assert(!strcmp(result_body,"https://api.introdb.app/segments?imdb_id=tt0108778&season=1&episode=14"));
+ assert(!strcmp(result_request,"https://api.introdb.app/segments?imdb_id=tt0108778&season=1&episode=14"));
  serve_evo(0,"/evo/skip-metadata?imdb_id=tt9876&is_movie=true");
  assert(!strcmp(result_status,"200 OK"));
- assert(!strcmp(result_body,"https://api.introdb.app/segments?imdb_id=tt9876&is_movie=true"));
+ assert(!strcmp(result_request,"https://api.introdb.app/segments?imdb_id=tt9876&is_movie=true"));
+ serve_evo(0,"/evo/skip-metadata?provider=aniskip&mal_id=21&episode=1");
+ assert(!strcmp(result_status,"200 OK"));
+ assert(!strcmp(result_request,"https://api.aniskip.com/v2/skip-times/21/1?types[]=op&types[]=ed&types[]=recap&types[]=mixed-op&types[]=mixed-ed&episodeLength=0"));
+ serve_evo(0,"/evo/skip-metadata?provider=animeskip-shows&anilist_id=16498&client_id=client-1");
+ assert(!strcmp(result_status,"200 OK"));
+ assert(strstr(result_request,"https://api.anime-skip.com/graphql|Content-Type: application/json|X-Client-ID: client-1|"));
+ assert(strstr(result_body,"findShowsByExternalId(service: ANILIST, serviceId: \\\"16498\\\")"));
+ serve_evo(0,"/evo/skip-metadata?provider=animeskip-episodes&show_id=01234567-89ab-cdef-0123-456789abcdef&client_id=client-1");
+ assert(!strcmp(result_status,"200 OK"));
+ assert(strstr(result_body,"findEpisodesByShowId(showId: \\\"01234567-89ab-cdef-0123-456789abcdef\\\")"));
  const char *bad[]={"imdb_id=tt1/evil&season=1&episode=14","imdb_id=tt1&season=1/evil&episode=14",
  "imdb_id=tt1&season=1","imdb_id=tt&is_movie=true","imdb_id=tt1&is_movie=anything",
- "url=https://elsewhere.invalid/"};
+ "url=https://elsewhere.invalid/","provider=aniskip&mal_id=21/evil&episode=1",
+ "provider=animeskip-shows&anilist_id=16498&client_id=bad id",
+ "provider=animeskip-episodes&show_id=not-a-uuid&client_id=client-1",
+ "provider=elsewhere&mal_id=21&episode=1"};
  for(size_t i=0;i<sizeof bad/sizeof bad[0];i++) {
   char path[256];snprintf(path,sizeof path,"/evo/skip-metadata?%s",bad[i]);serve_evo(0,path);
   assert(!strcmp(result_status,"400 Bad Request"));assert(!strcmp(result_body,"{}"));
@@ -1875,6 +1894,71 @@ int main(void) {
             subprocess.run([compiler, '-D_POSIX_C_SOURCE=200809L', '-Wall', '-Wextra', '-Werror',
                 str(root/'probe.c'), '-o', str(root/'probe')], check=True)
             subprocess.run([str(root/'probe')], check=True)
+
+    def test_ps5_skip_lookup_uses_native_proxy_for_known_providers(self):
+        import json
+        import os
+        import tarfile
+        import polish
+        pin = next(p for p in json.loads((Path(__file__).resolve().parents[1]/'deps.lock').read_text())['artifacts']
+                   if p['id'] == 'nuvio-tv-source')
+        archive = Path(os.environ.get('NUVIO_CACHE_DIR', Path(__file__).resolve().parents[1]/'.cache'))/pin['cache_file']
+        if not archive.exists():
+            self.skipTest('Pinned Nuvio archive not cached; no network fetch')
+        with tempfile.TemporaryDirectory() as directory:
+            with tarfile.open(archive) as handle:
+                handle.extractall(directory, filter='data')
+            nuvio = Path(directory)/pin['directory']
+            polish.patch_nuvio(nuvio)
+            source = (nuvio/'js/data/repository/skipIntroRepository.js').read_text()
+            script = r'''
+const assert=require('node:assert/strict');
+const vm=require('node:vm');
+const source=require('node:fs').readFileSync(process.argv[1],'utf8')
+  .replace(/^import .*;$/gm,'').replace(/export /g,'');
+const calls=[];
+const context=vm.createContext({
+  URL, AbortController, __NUVIO_PS5__:true,
+  Platform:{isTv:()=>false},
+  hasVidaaRuntime:()=>false,
+  withRequestTimeout:(fn)=>fn(null),
+  fetch:async(url, options)=>{calls.push({url, method:options.method, headers:options.headers, body:options.body});
+    return {ok:true, json:async()=>({ok:true})};}
+});
+vm.runInContext(source+'\nthis.fetchJson=fetchJson;', context);
+(async()=>{
+  await context.fetchJson('https://api.introdb.app/segments?imdb_id=tt1&season=1&episode=2');
+  await context.fetchJson('https://api.aniskip.com/v2/skip-times/21/1?types[]=op&episodeLength=0');
+  await context.fetchJson('https://api.anime-skip.com/graphql', {
+    method:'POST',
+    headers:{'Content-Type':'application/json','X-Client-ID':'client-1'},
+    body:JSON.stringify({query:'{ findShowsByExternalId(service: ANILIST, serviceId: "16498") { id } }'})
+  });
+  await context.fetchJson('https://api.anime-skip.com/graphql', {
+    method:'POST',
+    headers:{'Content-Type':'application/json','X-Client-ID':'client-1'},
+    body:JSON.stringify({query:'{ findEpisodesByShowId(showId: "01234567-89ab-cdef-0123-456789abcdef") { season number } }'})
+  });
+  await context.fetchJson('https://elsewhere.invalid/segments');
+  assert.equal(calls[0].url,'/evo/skip-metadata?imdb_id=tt1&season=1&episode=2');
+  assert.equal(calls[0].method,'GET');
+  assert.equal(calls[1].url,'/evo/skip-metadata?provider=aniskip&mal_id=21&episode=1');
+  assert.equal(calls[2].url,'/evo/skip-metadata?provider=animeskip-shows&anilist_id=16498&client_id=client-1');
+  assert.equal(calls[2].method,'GET');
+  assert.equal(calls[2].body, undefined);
+  assert.equal(calls[3].url,'/evo/skip-metadata?provider=animeskip-episodes&show_id=01234567-89ab-cdef-0123-456789abcdef&client_id=client-1');
+  assert.equal(calls[4].url,'https://elsewhere.invalid/segments');
+  assert.equal(calls[4].method,'GET');
+  context.__NUVIO_PS5__=false;
+  calls.length=0;
+  await context.fetchJson('https://api.aniskip.com/v2/skip-times/21/1?types[]=op&episodeLength=0');
+  assert.equal(calls[0].url,'https://api.aniskip.com/v2/skip-times/21/1?types[]=op&episodeLength=0');
+})().catch(error=>{console.error(error); process.exitCode=1;});
+'''
+            path = Path(directory)/'skip.js'
+            path.write_text(source)
+            import subprocess
+            subprocess.run(['node', '-e', script, str(path)], check=True, timeout=20)
 
     def test_native_skip_handoff_waits_for_metadata_and_rejects_stale_selection(self):
         import json

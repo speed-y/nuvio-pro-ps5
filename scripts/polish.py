@@ -1262,6 +1262,25 @@ export function chooseNewestRelease(releases, currentVersion) {
   if (update.downloadUrl && update.downloadUrl !== update.releaseUrl) {
     addLink("Download package", update.downloadUrl);
   }''')
+    # The fork serves only its own releases. Drop unused store-package helpers
+    # that still name the official Nuvio TV downloads.
+    source = service.read_text()
+    start = source.find('// The release\'s webOS package')
+    end = source.find('const FORK_VERSION_TAG')
+    if start < 0 or end < 0 or end <= start:
+        raise RuntimeError('Pinned update package helpers changed')
+    source = source[:start] + source[end:]
+    start = source.find('// Only advertise a sideload update')
+    end = source.find('export async function getLatestAppUpdate')
+    if start < 0 or end < 0 or end <= start:
+        raise RuntimeError('Pinned Vega package helper changed')
+    service.write_text(source[:start] + source[end:])
+    replace(prompt,
+        '"VIDAA updates are installed with Nuvio TV Installer on the same network. Install the new package over the current version, then restart the TV so the local service loads it. App data and settings are kept."',
+        '"Download the newer Nuvio Pro package from this project\'s GitHub releases."')
+    replace(prompt,
+        '"This update requires a manual installation with Nuvio TV Installer: it cannot be installed directly on the TV. Once this version is installed, future ordinary updates will install automatically on the TV."',
+        '"Download the newer Nuvio Pro package from this project\'s GitHub releases."')
 
 
 def patch_nuvio(nuvio):
@@ -1944,14 +1963,57 @@ def patch_nuvio(nuvio):
       }''')
     replace(nuvio/'js/data/repository/skipIntroRepository.js',
         '''      const read = hasVidaaRuntime() ? fetchVidaaRead : fetch;
-      const response = await read(url, {''',
-        '''      // IntroDB does not allow the console's loopback browser origin.
-      // Keep its existing mapping/cache and fetch only this service natively.
+      const response = await read(url, {
+        method: options.method || "GET",
+        headers: options.headers || undefined,
+        body: options.body || undefined,
+        mode: "cors",
+        cache: "no-store",
+        ...(signal ? { signal } : {})
+      });''',
+        '''      // These skip services do not allow the console's loopback browser origin.
+      // Keep the existing mapping and cache, and fetch only known requests natively.
       const endpoint = new URL(url);
-      const target = globalThis.__NUVIO_PS5__ && endpoint.origin === "https://api.introdb.app" && endpoint.pathname === "/segments"
-        ? "/evo/skip-metadata" + endpoint.search : url;
+      let target = url;
+      let nativeSkip = false;
+      if (globalThis.__NUVIO_PS5__) {
+        if (endpoint.origin === "https://api.introdb.app" && endpoint.pathname === "/segments") {
+          target = "/evo/skip-metadata" + endpoint.search;
+          nativeSkip = true;
+        } else if (endpoint.origin === "https://api.aniskip.com") {
+          const match = endpoint.pathname.match(/^\\/v2\\/skip-times\\/([0-9]+)\\/([0-9]+)$/);
+          if (match) {
+            target = "/evo/skip-metadata?provider=aniskip&mal_id=" + match[1] + "&episode=" + match[2];
+            nativeSkip = true;
+          }
+        } else if (endpoint.origin === "https://api.anime-skip.com" && endpoint.pathname === "/graphql") {
+          const clientId = String((options.headers && options.headers["X-Client-ID"]) || "");
+          const body = String(options.body || "");
+          const shows = body.match(/findShowsByExternalId\\(service: ANILIST, serviceId: \\\\"([0-9]+)\\\\"\\)/);
+          const episodes = body.match(/findEpisodesByShowId\\(showId: \\\\"([0-9a-fA-F-]{36})\\\\"\\)/);
+          if (clientId && shows) {
+            target = "/evo/skip-metadata?provider=animeskip-shows&anilist_id=" + shows[1] + "&client_id=" + encodeURIComponent(clientId);
+            nativeSkip = true;
+          } else if (clientId && episodes) {
+            target = "/evo/skip-metadata?provider=animeskip-episodes&show_id=" + episodes[1] + "&client_id=" + encodeURIComponent(clientId);
+            nativeSkip = true;
+          }
+        }
+      }
       const read = hasVidaaRuntime() ? fetchVidaaRead : fetch;
-      const response = await read(target, {''')
+      const response = await read(target, nativeSkip ? {
+        method: "GET",
+        mode: "cors",
+        cache: "no-store",
+        ...(signal ? { signal } : {})
+      } : {
+        method: options.method || "GET",
+        headers: options.headers || undefined,
+        body: options.body || undefined,
+        mode: "cors",
+        cache: "no-store",
+        ...(signal ? { signal } : {})
+      });''')
     app=nuvio/'js/app.js'
     replace(app, 'void loadRemoteStylesheet(REMOTE_FONT_STYLESHEETS.text);', '''function loadRemoteStylesheetWithRetry(href, onRecovered) {
   const first = loadRemoteStylesheet(href);
@@ -2591,41 +2653,132 @@ void OsdScreen::draw_top(DrawList &list, const Context &ctx) const''')
 
 
 def patch_skip_metadata_proxy(source):
-    """Fetch only validated IntroDB metadata, never an arbitrary client URL."""
+    """Fetch only validated skip metadata, never an arbitrary client URL."""
     anchor = 'static void serve_evo(int fd, const char *path)'
     if source.count(anchor) != 1 or source.count('#include "evo_webui.h"') != 1:
         raise RuntimeError('Pinned skip metadata anchors changed')
     source = source.replace('#include "evo_webui.h"', '#include "evo_webui.h"\n#include "evo_net.h"')
-    source = source.replace(anchor, r'''static void serve_skip_metadata(int fd, const char *path)
+    source = source.replace(anchor, r'''static int skip_digits(const char *value)
 {
-    char imdb[32], season[16], episode[16], movie[16], url[256];
-    query_param(path, "imdb_id", imdb, sizeof imdb);
-    query_param(path, "season", season, sizeof season);
-    query_param(path, "episode", episode, sizeof episode);
-    query_param(path, "is_movie", movie, sizeof movie);
-    int valid_id = !strncmp(imdb, "tt", 2) && imdb[2] &&
-        strspn(imdb + 2, "0123456789") == strlen(imdb + 2);
-    int series = season[0] && episode[0] &&
-        strspn(season, "0123456789") == strlen(season) &&
-        strspn(episode, "0123456789") == strlen(episode);
-    if (!valid_id || (strcmp(movie, "true") && (movie[0] || !series))) {
-        respond(fd, "400 Bad Request", "application/json", "{}", 2);
-        return;
+    size_t n = strlen(value);
+    return n > 0 && n <= 16 && strspn(value, "0123456789") == n;
+}
+
+static int skip_token(const char *value)
+{
+    size_t i, n = strlen(value);
+    if (!n || n > 128) return 0;
+    for (i = 0; i < n; i++) {
+        char c = value[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'))
+            return 0;
     }
-    if (!strcmp(movie, "true"))
-        snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&is_movie=true", imdb);
-    else
-        snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&season=%s&episode=%s", imdb, season, episode);
-    char *body = NULL;
-    size_t length = 0;
-    int status = 0;
-    int rc = evo_net_http_get_sync(url, NULL, 0, &body, &length, &status);
+    return 1;
+}
+
+static int skip_uuid(const char *value)
+{
+    size_t i;
+    if (strlen(value) != 36) return 0;
+    for (i = 0; i < 36; i++) {
+        char c = value[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return 0;
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void serve_skip_body(int fd, int rc, int status, char *body, size_t length, size_t limit)
+{
     tlog("skip metadata: rc=%d status=%d bytes=%zu", rc, status, length);
-    if (!rc && status == 200 && body && length <= 32768)
+    if (!rc && status == 200 && body && length <= limit)
         respond(fd, "200 OK", "application/json", body, length);
     else
         respond(fd, "502 Bad Gateway", "application/json", "{}", 2);
     free(body);
+}
+
+static void serve_skip_metadata(int fd, const char *path)
+{
+    char provider[32], imdb[32], season[16], episode[16], movie[16];
+    char mal[32], anilist[32], show[40], client[160], url[320], payload[192], client_header[192];
+    const char *headers[2];
+    char *body = NULL;
+    size_t length = 0;
+    int status = 0;
+    int rc;
+    query_param(path, "provider", provider, sizeof provider);
+    if (!provider[0] || !strcmp(provider, "introdb")) {
+        query_param(path, "imdb_id", imdb, sizeof imdb);
+        query_param(path, "season", season, sizeof season);
+        query_param(path, "episode", episode, sizeof episode);
+        query_param(path, "is_movie", movie, sizeof movie);
+        int valid_id = !strncmp(imdb, "tt", 2) && imdb[2] &&
+            strspn(imdb + 2, "0123456789") == strlen(imdb + 2);
+        int series = season[0] && episode[0] && skip_digits(season) && skip_digits(episode);
+        if (!valid_id || (strcmp(movie, "true") && (movie[0] || !series))) {
+            respond(fd, "400 Bad Request", "application/json", "{}", 2);
+            return;
+        }
+        if (!strcmp(movie, "true"))
+            snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&is_movie=true", imdb);
+        else
+            snprintf(url, sizeof url, "https://api.introdb.app/segments?imdb_id=%s&season=%s&episode=%s", imdb, season, episode);
+        rc = evo_net_http_get_sync(url, NULL, 0, &body, &length, &status);
+        serve_skip_body(fd, rc, status, body, length, 32768);
+        return;
+    }
+    if (!strcmp(provider, "aniskip")) {
+        query_param(path, "mal_id", mal, sizeof mal);
+        query_param(path, "episode", episode, sizeof episode);
+        if (!skip_digits(mal) || !skip_digits(episode)) {
+            respond(fd, "400 Bad Request", "application/json", "{}", 2);
+            return;
+        }
+        snprintf(url, sizeof url,
+                 "https://api.aniskip.com/v2/skip-times/%s/%s?types[]=op&types[]=ed&types[]=recap&types[]=mixed-op&types[]=mixed-ed&episodeLength=0",
+                 mal, episode);
+        rc = evo_net_http_get_sync(url, NULL, 0, &body, &length, &status);
+        serve_skip_body(fd, rc, status, body, length, 32768);
+        return;
+    }
+    if (!strcmp(provider, "animeskip-shows") || !strcmp(provider, "animeskip-episodes")) {
+        query_param(path, "client_id", client, sizeof client);
+        if (!skip_token(client)) {
+            respond(fd, "400 Bad Request", "application/json", "{}", 2);
+            return;
+        }
+        if (!strcmp(provider, "animeskip-shows")) {
+            query_param(path, "anilist_id", anilist, sizeof anilist);
+            if (!skip_digits(anilist)) {
+                respond(fd, "400 Bad Request", "application/json", "{}", 2);
+                return;
+            }
+            snprintf(payload, sizeof payload,
+                     "{\"query\":\"{ findShowsByExternalId(service: ANILIST, serviceId: \\\"%s\\\") { id } }\"}",
+                     anilist);
+        } else {
+            query_param(path, "show_id", show, sizeof show);
+            if (!skip_uuid(show)) {
+                respond(fd, "400 Bad Request", "application/json", "{}", 2);
+                return;
+            }
+            snprintf(payload, sizeof payload,
+                     "{\"query\":\"{ findEpisodesByShowId(showId: \\\"%s\\\") { season number baseDuration timestamps { at type { name } } } }\"}",
+                     show);
+        }
+        snprintf(client_header, sizeof client_header, "X-Client-ID: %s", client);
+        headers[0] = "Content-Type: application/json";
+        headers[1] = client_header;
+        rc = evo_net_http_post_sync("https://api.anime-skip.com/graphql", payload, headers, 2, &body, &length, &status);
+        serve_skip_body(fd, rc, status, body, length, 262144);
+        return;
+    }
+    respond(fd, "400 Bad Request", "application/json", "{}", 2);
 }
 
 ''' + anchor)

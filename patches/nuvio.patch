@@ -1595,30 +1595,105 @@
  const DEFAULT_TIMEOUT_MS = 8000;
  const DEFAULT_RETRY_DELAY_MS = 2000;
  const DEFAULT_MAX_ATTEMPTS = 2;
-@@ -135,25 +135,56 @@
-   return { url: asset.browser_download_url, size, sha256: digest[1].toLowerCase() };
+@@ -54,122 +54,56 @@
+   return String(release?.tag_name || release?.name || "").trim();
  }
  
+-// The release's webOS package, only when GitHub lists a checksum for it. Full HD
+-// and HD sets draw apps on a 1280x720 plane and need the package declaring it.
+-export function parseWebosPackage(release, tag) {
+-  // Keep the installed package variant even when the viewport is resized.
+-  const resolution = globalThis.__NUVIO_WEBOS_RESOLUTION__;
+-  const use720 = resolution
+-    ? resolution === "1280x720"
+-    : Boolean(globalThis.__NUVIO_WEBOS_UI_PLANE__);
+-  return findWebosPackage(release, tag, use720 ? "NuvioTV-webOS-FullHD-" : "NuvioTV-webOS-");
+-}
+-
+-function findWebosPackage(release, tag, prefix) {
+-  const rawTag = String(tag || "").trim();
+-  const names = new Set([`${prefix}${normalizeAppVersion(tag)}.ipk`]);
+-  // Release tags are usually bare (1.5.4), but accept a v-prefixed tag too:
+-  // the release workflow names the asset from the tag as published.
+-  if (rawTag) {
+-    names.add(`${prefix}${rawTag}.ipk`);
+-  }
+-  const assets = Array.isArray(release?.assets) ? release.assets : [];
+-  const asset = assets.find((item) => names.has(item?.name));
+-  const url = String(asset?.browser_download_url || "");
+-  const digest = String(asset?.digest || "").match(/^sha256:([0-9a-f]{64})$/i);
+-  if (!digest || !/^https:\/\/github\.com\/NuvioMedia\//i.test(url)) {
+-    return null;
+-  }
+-  return { url, sha256: digest[1].toLowerCase() };
+-}
+-
+-// The release's unsigned Tizen WGT: Tizen self-update reads its files with
+-// HTTP Range requests and checks each one against the update.json inside it.
+-export function parseTizenPackage(release, tag) {
+-  const names = new Set([
+-    `NuvioTV-Tizen-${normalizeAppVersion(tag)}.wgt`,
+-    `NuvioTV-Tizen-${String(tag || "").trim()}.wgt`
+-  ]);
+-  const assets = Array.isArray(release?.assets) ? release.assets : [];
+-  const asset = assets.find((item) => names.has(item?.name));
+-  if (!asset || !/^v?\d+\.\d+\.\d+$/i.test(tag)) return null;
+-  const base = "https://github.com/NuvioMedia/NuvioTVSmart/releases/download/" + tag + "/";
+-  function verifiedAsset(item, limit) {
+-    const size = Number(item?.size);
+-    const digest = /^sha256:([a-f0-9]{64})$/i.exec(item?.digest || "");
+-    if (
+-      !digest ||
+-      !Number.isSafeInteger(size) ||
+-      size <= 0 ||
+-      size > limit ||
+-      item.browser_download_url !== base + item.name
+-    )
+-      return null;
+-    return { url: item.browser_download_url, size, sha256: digest[1].toLowerCase() };
+-  }
+-  const wgt = verifiedAsset(asset, 64 * 1024 * 1024);
+-  if (!wgt) return null;
+-  const manifest = verifiedAsset(
+-    assets.find((item) => item.name === asset.name + ".json"),
+-    256 * 1024
+-  );
+-  return { ...wgt, manifest };
+-}
+-
+-// The VIDAA package is installed only by Nuvio TV Installer. The app checks
+-// that the release asset is public before offering the update notice.
+-export function parseVidaaPackage(release, tag) {
+-  const rawTag = String(tag || "").trim();
+-  const version = normalizeAppVersion(rawTag);
+-  if (!/^\d+\.\d+\.\d+$/.test(version)) return null;
+-  const names = new Set([`NuvioTV-VIDAA-${version}.zip`]);
+-  if (rawTag && rawTag !== version) names.add(`NuvioTV-VIDAA-${rawTag}.zip`);
+-  const base = "https://github.com/NuvioMedia/NuvioTVSmart/releases/download/" + rawTag + "/";
+-  const asset = (Array.isArray(release?.assets) ? release.assets : []).find(
+-    (item) => names.has(item?.name) && item?.browser_download_url === base + item.name
+-  );
+-  if (!asset || asset.state !== "uploaded") return null;
+-  const size = Number(asset.size);
+-  const digest = /^sha256:([a-f0-9]{64})$/i.exec(asset.digest || "");
+-  if (!digest || !Number.isSafeInteger(size) || size <= 0 || size > 256 * 1024 * 1024) return null;
+-  return { url: asset.browser_download_url, size, sha256: digest[1].toLowerCase() };
+-}
 +const FORK_VERSION_TAG = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
-+
+ 
  export function parseLatestRelease(release) {
 -  if (!release || release.draft || release.prerelease) {
--    return null;
--  }
--
++  if (!release || release.draft) {
+     return null;
+   }
+ 
 -  const tag = releaseTag(release);
 -  if (!tag) {
--    return null;
--  }
-+  if (!release || release.draft) {
-+    return null;
-+  }
-+
 +  const raw = releaseTag(release);
 +  const match = raw.match(FORK_VERSION_TAG);
 +  if (!match) {
-+    return null;
-+  }
+     return null;
+   }
 +  const tag = match[1];
 +  const assets = Array.isArray(release.assets) ? release.assets : [];
 +  const storeZip = assets.find((item) => item && item.name === "PPSA99996.zip");
@@ -1647,8 +1722,22 @@
 +    downloadUrl,
 +    ps5Package
    };
-+}
-+
+ }
+ 
+-// Only advertise a sideload update once the matching device package is public.
+-export function hasVegaPackage(release) {
+-  const tag = releaseTag(release);
+-  if (!/^v?\d+\.\d+\.\d+$/.test(tag) || !Array.isArray(release.assets)) return false;
+-  const name = "NuvioTV-Vega-armv7-" + tag + ".vpkg";
+-  const url = "https://github.com/NuvioMedia/NuvioTVSmart/releases/download/" + tag + "/" + name;
+-  return release.assets.some(
+-    (asset) =>
+-      asset?.name === name &&
+-      asset.browser_download_url === url &&
+-      asset.state === "uploaded" &&
+-      asset.size > 0 &&
+-      /^sha256:[a-f0-9]{64}$/i.test(asset.digest)
+-  );
 +export function chooseNewestRelease(releases, currentVersion) {
 +  const list = Array.isArray(releases) ? releases : releases ? [releases] : [];
 +  let best = null;
@@ -1664,8 +1753,8 @@
 +  return best;
  }
  
- // Only advertise a sideload update once the matching device package is public.
-@@ -198,21 +229,7 @@
+ export async function getLatestAppUpdate({
+@@ -198,21 +132,7 @@
          throw error;
        }
  
@@ -1718,22 +1807,51 @@
      const all = readAll();
 --- a/js/data/repository/skipIntroRepository.js
 +++ b/js/data/repository/skipIntroRepository.js
-@@ -244,8 +244,13 @@
+@@ -244,8 +244,42 @@
    const timeoutMs = Platform.isTv() ? 8000 : 3500;
    try {
      return await withRequestTimeout(async (signal) => {
-+      // IntroDB does not allow the console's loopback browser origin.
-+      // Keep its existing mapping/cache and fetch only this service natively.
++      // These skip services do not allow the console's loopback browser origin.
++      // Keep the existing mapping and cache, and fetch only known requests natively.
 +      const endpoint = new URL(url);
-+      const target = globalThis.__NUVIO_PS5__ && endpoint.origin === "https://api.introdb.app" && endpoint.pathname === "/segments"
-+        ? "/evo/skip-metadata" + endpoint.search : url;
++      let target = url;
++      let nativeSkip = false;
++      if (globalThis.__NUVIO_PS5__) {
++        if (endpoint.origin === "https://api.introdb.app" && endpoint.pathname === "/segments") {
++          target = "/evo/skip-metadata" + endpoint.search;
++          nativeSkip = true;
++        } else if (endpoint.origin === "https://api.aniskip.com") {
++          const match = endpoint.pathname.match(/^\/v2\/skip-times\/([0-9]+)\/([0-9]+)$/);
++          if (match) {
++            target = "/evo/skip-metadata?provider=aniskip&mal_id=" + match[1] + "&episode=" + match[2];
++            nativeSkip = true;
++          }
++        } else if (endpoint.origin === "https://api.anime-skip.com" && endpoint.pathname === "/graphql") {
++          const clientId = String((options.headers && options.headers["X-Client-ID"]) || "");
++          const body = String(options.body || "");
++          const shows = body.match(/findShowsByExternalId\(service: ANILIST, serviceId: \\"([0-9]+)\\"\)/);
++          const episodes = body.match(/findEpisodesByShowId\(showId: \\"([0-9a-fA-F-]{36})\\"\)/);
++          if (clientId && shows) {
++            target = "/evo/skip-metadata?provider=animeskip-shows&anilist_id=" + shows[1] + "&client_id=" + encodeURIComponent(clientId);
++            nativeSkip = true;
++          } else if (clientId && episodes) {
++            target = "/evo/skip-metadata?provider=animeskip-episodes&show_id=" + episodes[1] + "&client_id=" + encodeURIComponent(clientId);
++            nativeSkip = true;
++          }
++        }
++      }
        const read = hasVidaaRuntime() ? fetchVidaaRead : fetch;
 -      const response = await read(url, {
-+      const response = await read(target, {
++      const response = await read(target, nativeSkip ? {
++        method: "GET",
++        mode: "cors",
++        cache: "no-store",
++        ...(signal ? { signal } : {})
++      } : {
          method: options.method || "GET",
          headers: options.headers || undefined,
          body: options.body || undefined,
-@@ -454,8 +459,10 @@
+@@ -454,8 +488,10 @@
      const url = new URL("segments", baseUrl);
      url.searchParams.set("imdb_id", normalizedImdbId);
      url.searchParams.set("is_movie", "true");
@@ -2334,6 +2452,17 @@
  import { resolveWebosUpdateInstaller } from "../../core/update/webosSelfUpdate.js";
  import { NuvioDialog } from "./nuvioDialog.js";
  
+@@ -83,8 +84,8 @@
+       ? "update_vidaa_manual_installer_note"
+       : "update_tizen_manual_installer_note",
+     Platform.isVidaa()
+-      ? "VIDAA updates are installed with Nuvio TV Installer on the same network. Install the new package over the current version, then restart the TV so the local service loads it. App data and settings are kept."
+-      : "This update requires a manual installation with Nuvio TV Installer: it cannot be installed directly on the TV. Once this version is installed, future ordinary updates will install automatically on the TV."
++      ? "Download the newer Nuvio Pro package from this project's GitHub releases."
++      : "Download the newer Nuvio Pro package from this project's GitHub releases."
+   );
+   content.appendChild(note);
+ }
 @@ -105,6 +106,20 @@
  
    const notes = buildReleaseNotesContent(update.notes, documentRef);

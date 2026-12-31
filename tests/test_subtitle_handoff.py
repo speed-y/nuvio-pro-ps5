@@ -226,6 +226,18 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
    assert.equal(screen.subtitles.length,0);
    pending[base+1]([{url:'https://subs.invalid/new-mount.srt'}]);await newMount;
    assert.equal(screen.subtitles[0].url,'https://subs.invalid/new-mount.srt');
+   // Collide subtitleLoadToken with the previous request. Upstream then accepts
+   // the late result. The PS5 adapter still drops it because the mount changed.
+   const collision=pending.length;
+   vm.runInContext('(function(){'+data.remount+'}).call(screen)',ctx);
+   const staleMount=screen.loadSubtitles();
+   const staleToken=screen.subtitleLoadToken;
+   vm.runInContext('(function(){'+data.remount+'}).call(screen)',ctx);
+   screen.loadSubtitles();
+   screen.subtitleLoadToken=staleToken;
+   pending[collision]([{url:'https://subs.invalid/collided-mount.srt'}]);await staleMount;
+   if(adapted) assert.equal(screen.subtitles.length,0);
+   else assert.equal(screen.subtitles[0].url,'https://subs.invalid/collided-mount.srt');
    assert.equal(await ctx.__nuvioSendSubtitles('session-one'),false);
  }
  assert.deepEqual(results,[0,1]);
