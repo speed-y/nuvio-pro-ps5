@@ -5,9 +5,10 @@
 Read [Architecture](ARCHITECTURE.md) before you change code. Read `AGENTS.md` for the project boundaries, and check
 `git status --short` before you edit so you keep unrelated work.
 
-Keep the native title identity and the private data paths stable. Use the
-existing source adapters for upstream changes. Read the pinned declaration and a
-working example before you add a platform API call.
+Keep the released title identity `PPSA99996` and `/data/nuvio` stable.
+Pull-request builds use `PPSA99995` and `/data/nuvio-pr`.
+Use the existing source adapters for upstream changes.
+Read the pinned declaration and a working example before you add a platform API call.
 
 ## Check a change
 

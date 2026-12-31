@@ -19,6 +19,7 @@ import urllib.request
 import zipfile
 import polish
 import patches
+import channel
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = Path(os.environ.get('NUVIO_CACHE_DIR', str(ROOT/'.cache')))
@@ -1600,18 +1601,46 @@ def configure_ui(ui):
     path.write_text(source)
     shutil.copyfile(ROOT/'scripts/ps5-input.js', ui/'ps5-input.js')
     index = ui/'index.html'
-    index.write_text(patch_index(index.read_text()))
+    html = patch_index(index.read_text())
+    if channel.is_pr():
+        if html.count('</head>') != 1:
+            raise RuntimeError('UI index head changed before the PR channel flag')
+        html = html.replace('</head>', '<script>globalThis.__NUVIO_PR__=true;</script></head>')
+    index.write_text(html)
 
 
 def stamp_fork_version(nv):
     """Publish this fork's VERSION inside the browser bundle, not upstream 1.4.x."""
-    version = (ROOT/'VERSION').read_text().strip()
-    if not version:
-        raise RuntimeError('VERSION is empty')
+    # Keep the generated patch on the release version. A PR build stamps its
+    # own version into the built UI after the patch is written.
+    version = channel.release_version()
     package_path = nv/'package.json'
     package = json.loads(package_path.read_text())
     package['version'] = version
     package_path.write_text(json.dumps(package, indent=2) + '\n')
+
+
+def stamp_pr_ui_version(ui):
+    """Put the PR version into the built UI without changing the committed patch."""
+    if not channel.is_pr():
+        return
+    old = channel.release_version()
+    new = channel.version()
+    if old == new or new in old:
+        raise RuntimeError('PR version must extend the release version')
+    stamped = 0
+    for path in Path(ui).rglob('*'):
+        if not path.is_file() or path.suffix.lower() not in {'.js', '.html', '.json'}:
+            continue
+        text = path.read_text()
+        if old not in text:
+            continue
+        if new in text:
+            raise RuntimeError('PR UI version was already stamped: ' + str(path))
+        path.write_text(text.replace(old, new))
+        stamped += 1
+    if stamped == 0:
+        raise RuntimeError('Built UI did not contain the release version')
 
 
 def main():
@@ -1638,6 +1667,7 @@ def main():
     shutil.copytree(nv/'dist', ui, dirs_exist_ok=True)
     configure_ui(ui)
     if args.ui_only:
+        stamp_pr_ui_version(ui)
         print('Host UI built:', ui)
         return
     host = os.uname().sysname
@@ -1688,11 +1718,18 @@ def main():
     input_glyphs.install(evo)
     patches.write_patch(fetch('evo-player-nuvio-source')[1], evo, ROOT/'patches/evo.patch')
     patches.write_patch(fetch('nuvio-tv-source')[1], nv, ROOT/'patches/nuvio.patch')
+    title = channel.title()
+    helpers = channel.stage_scripts(WORK)
+    if channel.is_pr():
+        # Patches keep the release identity and version. The PR tree is rewritten after that.
+        stamp_pr_ui_version(WORK/'ui')
+        channel.rewrite_tree(evo/'projects/evoplayer')
+        channel.stamp_param(evo/'projects/evoplayer/sce_sys/param.json')
     bootstrap_metadata = None
     if args.auto_bootstrap is not None:
         payload = WORK/'bootstrap-promote.elf'
         run([sdk/'bin/prospero-clang', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
-             ROOT/'scripts/promote.c', '-lkernel_sys', '-lkernel_web', '-o', payload], env=env)
+             helpers/'promote.c', '-lkernel_sys', '-lkernel_web', '-o', payload], env=env)
         import elfcheck
         elfcheck.validate(str(payload))
         raw = payload.read_bytes()
@@ -1721,14 +1758,14 @@ def main():
         auth_profile = sdk_install_auth_profile(profile_source.read_text())
         tool = evo/'output/app/.build/host/ps5-native-tool'
         run([tool, 'self', '--sign', '--in', evo/'output/app/.build/eboot.elf',
-             '--out', evo/'output/app'/TITLE/'eboot.bin', '--magic', '0x1D3D154F',
+             '--out', evo/'output/app'/title/'eboot.bin', '--magic', '0x1D3D154F',
              '--authority', auth_profile['authority'], '--auth-info', auth_profile['auth_info']])
-        run([tool, 'self', '--inspect', '--file', evo/'output/app'/TITLE/'eboot.bin'])
+        run([tool, 'self', '--inspect', '--file', evo/'output/app'/title/'eboot.bin'])
         auth_profile = {**auth_profile, 'source': 'SDK samples/install_app/Makefile',
                         'source_sha256': digest(profile_source)}
     # Reuse the reviewed, fixed-purpose controls with Nuvio's own identity.
-    control = (ROOT/'vendor/control.c').read_text().replace('AURORA', 'NUVIO').replace('Aurora', 'Nuvio').replace('aurora', 'nuvio').replace('PPSA99998', TITLE)
-    control = control.replace('PPSA99997', TITLE)
+    control = (ROOT/'vendor/control.c').read_text().replace('AURORA', 'NUVIO').replace('Aurora', 'Nuvio').replace('aurora', 'nuvio').replace('PPSA99998', title)
+    control = control.replace('PPSA99997', title)
     control = control.replace('../../payloads/common/sha256.h', str(ROOT/'vendor/sha256.h'))
     (WORK/'control.c').write_text(control)
     for action in (1, 2, 3, 4, 5):
@@ -1737,24 +1774,24 @@ def main():
              '-DNUVIO_CONTROL_ACTION='+str(action), *inputs, '-lkernel_sys', '-lkernel_web',
              '-lSceUserService', '-lSceSystemService', '-o', WORK/('control-'+str(action)+'.elf')], env=env)
     run([sdk/'bin/prospero-clang', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
-         ROOT/'scripts/close.c', '-lkernel_sys', '-lkernel_web', '-o', WORK/'close.elf'], env=env)
+         helpers/'close.c', '-lkernel_sys', '-lkernel_web', '-o', WORK/'close.elf'], env=env)
     run([sdk/'bin/prospero-clang', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
-         ROOT/'scripts/promote.c', '-lkernel_sys', '-lkernel_web',
+         helpers/'promote.c', '-lkernel_sys', '-lkernel_web',
          '-o', WORK/'promote.elf'], env=env)
     # One boot payload: it grants the title its network privilege and serves the
     # browser UI from the installed title folder (scripts/ui_server.c). That is
     # why no computer has to run an HTTP server on the same network.
     run([sdk/'bin/prospero-clang', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
-         '-DNUVIO_WATCH', ROOT/'scripts/promote.c', ROOT/'scripts/ui_server.c',
+         '-DNUVIO_WATCH', helpers/'promote.c', helpers/'ui_server.c',
          '-lkernel_sys', '-lkernel_web', '-o', WORK/'nuvio.elf'], env=env)
     self_updater = WORK/'self-updater.elf'
     run([sdk/'bin/prospero-clang', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
          '-I', sdk/'target/user/homebrew/include', '-L', sdk/'target/user/homebrew/lib',
-         ROOT/'scripts/self_updater.c', ROOT/'vendor/sha256.c',
+         helpers/'self_updater.c', ROOT/'vendor/sha256.c',
          '-lz', '-lkernel_sys', '-lkernel_web', '-o', self_updater], env=env)
     import elfcheck
     elfcheck.validate(str(self_updater))
-    dist = evo/'output/app'/TITLE
+    dist = evo/'output/app'/title
     shutil.copyfile(self_updater, dist/'self-updater.elf')
     (dist/'portable.txt').touch()
     # The upstream packager omits DDS. Assemble Shell media before hashing it.
@@ -1765,7 +1802,8 @@ def main():
     # app and the payload serves it over loopback with no LAN origin.
     shutil.rmtree(dist/'webui', ignore_errors=True)
     shutil.copytree(WORK/'ui', dist/'webui')
-    receipt = {'title_id': TITLE, 'firmware_validation': '[UNKNOWN]',
+    receipt = {'title_id': title, 'channel': channel.name(), 'version': channel.version(),
+               'content_version': channel.content_version(), 'firmware_validation': '[UNKNOWN]',
                'ui_hosting': 'title' if args.title_ui else 'boot-payload',
                'automatic_bootstrap': bootstrap_metadata, 'auth_profile': args.auth_profile, 'auth_profile_metadata': auth_profile,
                'diagnostic_mode': 'unpromoted_loopback' if loopback_diagnostic else None,

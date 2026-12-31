@@ -3,8 +3,9 @@
 ## Component boundaries
 
 The port uses the source revisions in [Sources](SOURCES.md).
-The console runs an EVO-derived native title with the identity `PPSA99996`. The
-browser UI travels inside the title folder. The title loads its embedded
+The console runs an EVO-derived native title with the identity `PPSA99996`.
+A pull-request build uses `PPSA99995` so it can stay installed beside the release.
+The browser UI travels inside the title folder. The title loads its embedded
 permission helper through the existing ELF loader and serves the UI over loopback.
 
 ```mermaid
@@ -32,6 +33,7 @@ port never runs a browser inside the native decoder.
 |---|---|---|
 | Title metadata | Assign the Nuvio name and `PPSA99996` | Keep the install separate from EVO and the upstream port |
 | Data paths | Use `/data/nuvio` | Keep settings separate from EVO |
+| PR builds | Use `PPSA99995`, `-pr` versions and `/data/nuvio-pr` | Keep a test install beside the released title |
 | Startup | Open the configured Nuvio provider automatically | Start in Nuvio browsing |
 | Browser layout | Use the full browser area | Remove the EVO navigation rail beside Nuvio |
 | Controller bridge | Direct X to the focused Nuvio element | Avoid activation at the fixed browser pointer |
@@ -46,9 +48,10 @@ port never runs a browser inside the native decoder.
 | Browser UI hosting | Serve `webui/` from the title over loopback | Remove the computer that served the UI |
 | Host build | Select Linux or macOS toolchains and host zlib | Build the same PS5 sources on either host |
 
-`sce_sys/param.json` in this repository holds the title identity and content
+`sce_sys/param.json` in this repository holds the released title identity and content
 version. The build copies those values into the generated title, so a release tag
 carries the metadata a store needs.
+The build rewrites a pull-request title to `PPSA99995` after it writes the patches.
 It also copies category `0` and badge `1` for Games classification and home-screen selection music.
 The old upstream identity is `PPSA99997`. Historical evidence retains that identity.
 
@@ -315,7 +318,8 @@ permission to bind the loopback proxy. The failed bind
 returned `errno=13` on firmware 13.60. File access alone therefore did not give
 the network permission the proxy needs.
 
-The embedded one-shot helper matches `PPSA99996` and `eboot.bin` before it changes credentials.
+The embedded one-shot helper matches the built title ID and `eboot.bin` before it changes credentials.
+The released helper matches `PPSA99996`. The PR helper matches `PPSA99995`.
 SDK v0.50 initializes firmware-specific support before the helper's `main` and rejects unknown versions.
 Nuvio adds no second firmware allowlist to the one-shot helper, legacy watcher or close helper.
 It refuses a missing or ambiguous process match, applies the SDK example's capability and authentication values, then reads them back.
@@ -408,12 +412,14 @@ the process's main thread served every request.
 
 | Console path | Purpose |
 |---|---|
-| `/data/homebrew/PPSA99996` | Native folder title, including `webui/` |
-| `/data/nuvio/nuvio.conf` | Console UI origin the title opens |
+| `/data/homebrew/PPSA99996` | Released folder title, including `webui/` |
+| `/data/homebrew/PPSA99995` | Pull-request folder title, including `webui/` |
+| `/data/nuvio/nuvio.conf` | Console UI origin the released title opens |
 | `/data/nuvio/webui/<host>_<port>.json` | Private browser state for that origin |
 | `/data/nuvio/webui/<host>_<port>.json.progress.0` and `.progress.1` | Alternating native playback recovery checkpoints |
 | `/data/nuvio/addons.json` | Native addon manifest list |
 | `/data/nuvio/evo.log` | Private native diagnostics |
+| `/data/nuvio-pr/` | The same private files for the PR title |
 | `/data/homebrew/ps5-homebrew-dev` | Install staging and update backups |
 
 `control-5.elf` hashes the title's raw signed eboot on-console and writes an
@@ -500,6 +506,7 @@ The four-second discovery limit can still exclude slower responses.
 
 When the update check finds a newer `speed-y/nuvio-pro-ps5` release with a SHA-256 digest on `PPSA99996.zip`, the update prompt offers an Install button on PS5.
 The update check compares release tags with SemVer order.
+A PR build ignores those version tags. It follows the newest public `pr-<build>` release with a digest on `PPSA99995.zip`.
 A stable tag is newer than the same version with a prerelease suffix.
 `scripts/ps5-self-update.c` sends `/app0/self-updater.elf` to the loopback ELF loader on port 9021 and keeps that connection open.
 A size-bounded loader starts the helper and leaves the same connection as standard input and output.
@@ -507,9 +514,10 @@ The helper writes `PSU1-LOADER` and then speaks the `PSU1` stream on that connec
 ProsperoStore uses this same loader channel for its self-update helper.
 Loaders that read until EOF start the helper only after the app half-closes the transfer.
 For those loaders, the helper reads a one-time loopback port and nonce from `/data/nuvio/self-update.rendezvous` and connects back.
+A PR build uses `/data/nuvio-pr/self-update.rendezvous`.
 The helper verifies the SHA-256 digest, checks ZIP paths and symlinks, unpacks onto the same drive with `0777` permissions, and verifies `sce_sys/param.json` before reporting `staged`.
 After the browser flushes storage and sends `apply`, EVO drains the GPU and exits cleanly.
-The helper waits for `/mnt/sandbox/PPSA99996_*` to disappear and swaps the replaced entries atomically, rolling back on error.
+The helper waits for the running title sandbox to disappear and swaps the replaced entries atomically, rolling back on error.
 It then refreshes ShadowMountPlus metadata and any matching ProsperoStore receipt and posts a system notification.
 In-app self-update on firmware 12.70 remains a pending console check.
 
@@ -517,4 +525,5 @@ In-app self-update on firmware 12.70 remains a pending console check.
 
 `make release` writes the store artifact `PPSA99996.zip`, the complete package
 `nuvio-pro-ps5-<version>.zip`, the standalone helper ELFs and a `payloads.json` source
-for PS5 Payload Manager. See [Release](RELEASE.md).
+for PS5 Payload Manager.
+A PR build writes `PPSA99995.zip` instead. See [Release](RELEASE.md).
