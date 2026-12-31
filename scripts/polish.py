@@ -1066,6 +1066,90 @@ def patch_release_check(nuvio):
     replace(service,
         'const LATEST_RELEASE_URL = "https://api.github.com/repos/NuvioMedia/NuvioTVSmart/releases/latest";',
         'const LATEST_RELEASE_URL = "https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases?per_page=30";')
+    replace(service, '''export function isRemoteAppVersionNewer(remote, local) {
+  const remoteParts = parseAppVersionParts(remote);
+  const localParts = parseAppVersionParts(local);
+
+  if (!remoteParts || !localParts) {
+    const normalizedRemote = normalizeAppVersion(remote);
+    const normalizedLocal = normalizeAppVersion(local);
+    return Boolean(normalizedRemote && normalizedLocal && normalizedRemote !== normalizedLocal);
+  }
+
+  const length = Math.max(remoteParts.length, localParts.length);
+  for (let index = 0; index < length; index += 1) {
+    const remotePart = remoteParts[index] || 0;
+    const localPart = localParts[index] || 0;
+    if (remotePart !== localPart) {
+      return remotePart > localPart;
+    }
+  }
+  return false;
+}''', '''function parseForkVersion(raw) {
+  const normalized = normalizeAppVersion(raw);
+  const match = normalized.match(/^(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z.-]+))?$/);
+  if (!match) {
+    return null;
+  }
+  return {
+    core: [Number(match[1]), Number(match[2]), Number(match[3])],
+    pre: match[4] ? match[4].split(".") : null
+  };
+}
+
+function comparePrerelease(remote, local) {
+  if (remote === null && local === null) {
+    return 0;
+  }
+  // A version without a prerelease suffix is newer than the same core version with one.
+  if (remote === null) {
+    return 1;
+  }
+  if (local === null) {
+    return -1;
+  }
+  const length = Math.max(remote.length, local.length);
+  for (let index = 0; index < length; index += 1) {
+    if (remote[index] === undefined) {
+      return -1;
+    }
+    if (local[index] === undefined) {
+      return 1;
+    }
+    const remoteNumeric = /^\\d+$/.test(remote[index]);
+    const localNumeric = /^\\d+$/.test(local[index]);
+    if (remoteNumeric && localNumeric) {
+      const delta = Number(remote[index]) - Number(local[index]);
+      if (delta !== 0) {
+        return delta;
+      }
+      continue;
+    }
+    if (remoteNumeric !== localNumeric) {
+      return remoteNumeric ? -1 : 1;
+    }
+    if (remote[index] !== local[index]) {
+      return remote[index] < local[index] ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+export function isRemoteAppVersionNewer(remote, local) {
+  const remoteVersion = parseForkVersion(remote);
+  const localVersion = parseForkVersion(local);
+  if (!remoteVersion || !localVersion) {
+    const normalizedRemote = normalizeAppVersion(remote);
+    const normalizedLocal = normalizeAppVersion(local);
+    return Boolean(normalizedRemote && normalizedLocal && normalizedRemote !== normalizedLocal);
+  }
+  for (let index = 0; index < 3; index += 1) {
+    if (remoteVersion.core[index] !== localVersion.core[index]) {
+      return remoteVersion.core[index] > localVersion.core[index];
+    }
+  }
+  return comparePrerelease(remoteVersion.pre, localVersion.pre) > 0;
+}''')
     replace(service, '''export function parseLatestRelease(release) {
   if (!release || release.draft || release.prerelease) {
     return null;

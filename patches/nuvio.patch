@@ -1595,7 +1595,91 @@
  const DEFAULT_TIMEOUT_MS = 8000;
  const DEFAULT_RETRY_DELAY_MS = 2000;
  const DEFAULT_MAX_ATTEMPTS = 2;
-@@ -54,122 +54,56 @@
+@@ -29,147 +29,126 @@
+   return parts.length > 0 ? parts : null;
+ }
+ 
++function parseForkVersion(raw) {
++  const normalized = normalizeAppVersion(raw);
++  const match = normalized.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
++  if (!match) {
++    return null;
++  }
++  return {
++    core: [Number(match[1]), Number(match[2]), Number(match[3])],
++    pre: match[4] ? match[4].split(".") : null
++  };
++}
++
++function comparePrerelease(remote, local) {
++  if (remote === null && local === null) {
++    return 0;
++  }
++  // A version without a prerelease suffix is newer than the same core version with one.
++  if (remote === null) {
++    return 1;
++  }
++  if (local === null) {
++    return -1;
++  }
++  const length = Math.max(remote.length, local.length);
++  for (let index = 0; index < length; index += 1) {
++    if (remote[index] === undefined) {
++      return -1;
++    }
++    if (local[index] === undefined) {
++      return 1;
++    }
++    const remoteNumeric = /^\d+$/.test(remote[index]);
++    const localNumeric = /^\d+$/.test(local[index]);
++    if (remoteNumeric && localNumeric) {
++      const delta = Number(remote[index]) - Number(local[index]);
++      if (delta !== 0) {
++        return delta;
++      }
++      continue;
++    }
++    if (remoteNumeric !== localNumeric) {
++      return remoteNumeric ? -1 : 1;
++    }
++    if (remote[index] !== local[index]) {
++      return remote[index] < local[index] ? -1 : 1;
++    }
++  }
++  return 0;
++}
++
+ export function isRemoteAppVersionNewer(remote, local) {
+-  const remoteParts = parseAppVersionParts(remote);
+-  const localParts = parseAppVersionParts(local);
+-
+-  if (!remoteParts || !localParts) {
++  const remoteVersion = parseForkVersion(remote);
++  const localVersion = parseForkVersion(local);
++  if (!remoteVersion || !localVersion) {
+     const normalizedRemote = normalizeAppVersion(remote);
+     const normalizedLocal = normalizeAppVersion(local);
+     return Boolean(normalizedRemote && normalizedLocal && normalizedRemote !== normalizedLocal);
+   }
+-
+-  const length = Math.max(remoteParts.length, localParts.length);
+-  for (let index = 0; index < length; index += 1) {
+-    const remotePart = remoteParts[index] || 0;
+-    const localPart = localParts[index] || 0;
+-    if (remotePart !== localPart) {
+-      return remotePart > localPart;
+-    }
+-  }
+-  return false;
++  for (let index = 0; index < 3; index += 1) {
++    if (remoteVersion.core[index] !== localVersion.core[index]) {
++      return remoteVersion.core[index] > localVersion.core[index];
++    }
++  }
++  return comparePrerelease(remoteVersion.pre, localVersion.pre) > 0;
+ }
+ 
+ function releaseTag(release) {
    return String(release?.tag_name || release?.name || "").trim();
  }
  
@@ -1683,17 +1767,22 @@
  
  export function parseLatestRelease(release) {
 -  if (!release || release.draft || release.prerelease) {
-+  if (!release || release.draft) {
-     return null;
-   }
- 
+-    return null;
+-  }
+-
 -  const tag = releaseTag(release);
 -  if (!tag) {
+-    return null;
+-  }
++  if (!release || release.draft) {
++    return null;
++  }
++
 +  const raw = releaseTag(release);
 +  const match = raw.match(FORK_VERSION_TAG);
 +  if (!match) {
-     return null;
-   }
++    return null;
++  }
 +  const tag = match[1];
 +  const assets = Array.isArray(release.assets) ? release.assets : [];
 +  const storeZip = assets.find((item) => item && item.name === "PPSA99996.zip");
@@ -1754,7 +1843,7 @@
  }
  
  export async function getLatestAppUpdate({
-@@ -198,21 +132,7 @@
+@@ -198,21 +177,7 @@
          throw error;
        }
  

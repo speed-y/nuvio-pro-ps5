@@ -499,6 +499,8 @@ The four-second discovery limit can still exclude slower responses.
 ## In-app self-update
 
 When the update check finds a newer `speed-y/nuvio-pro-ps5` release with a SHA-256 digest on `PPSA99996.zip`, the update prompt offers an Install button on PS5.
+The update check compares release tags with SemVer order.
+A stable tag is newer than the same version with a prerelease suffix.
 `scripts/ps5-self-update.c` sends `/app0/self-updater.elf` to the loopback ELF loader on port 9021 and keeps that connection open.
 A size-bounded loader starts the helper and leaves the same connection as standard input and output.
 The helper writes `PSU1-LOADER` and then speaks the `PSU1` stream on that connection.
