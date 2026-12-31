@@ -46,6 +46,22 @@
 #define SELF_UPDATE_TITLE_ID "PPSA99996"
 #endif
 
+#ifndef SELF_UPDATE_PR_CHANNEL
+#define SELF_UPDATE_PR_CHANNEL 0
+#endif
+
+#ifndef SELF_UPDATE_TOKEN_PATH
+#define SELF_UPDATE_TOKEN_PATH "/data/nuvio/github.token"
+#endif
+
+#ifndef SELF_UPDATE_ASSET_URL_PREFIX
+#define SELF_UPDATE_ASSET_URL_PREFIX "https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases/assets/"
+#endif
+
+#ifndef SELF_UPDATE_RELEASES_URL
+#define SELF_UPDATE_RELEASES_URL "https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases?per_page=100"
+#endif
+
 #ifndef SELF_UPDATE_APP_NAME
 #define SELF_UPDATE_APP_NAME "Nuvio Pro"
 #endif
@@ -115,17 +131,70 @@ static int upd_valid_url(const char *url)
 {
     if (!url) return 0;
     size_t len = strlen(url);
-    size_t plen = strlen(SELF_UPDATE_URL_PREFIX);
-    size_t slen = strlen(SELF_UPDATE_URL_SUFFIX);
-    if (len <= plen + slen || len >= sizeof s_upd_req.url) return 0;
-    if (strncmp(url, SELF_UPDATE_URL_PREFIX, plen) != 0) return 0;
-    if (strcmp(url + len - slen, SELF_UPDATE_URL_SUFFIX) != 0) return 0;
+    if (len == 0 || len >= sizeof s_upd_req.url) return 0;
     for (size_t i = 0; i < len; ++i) {
         unsigned char c = (unsigned char)url[i];
         if (c <= 0x20 || c >= 0x7f) return 0;
     }
+#if SELF_UPDATE_PR_CHANNEL
+    size_t plen = strlen(SELF_UPDATE_ASSET_URL_PREFIX);
+    if (len <= plen || strncmp(url, SELF_UPDATE_ASSET_URL_PREFIX, plen) != 0) return 0;
+    for (size_t i = plen; i < len; ++i) {
+        if (url[i] < '0' || url[i] > '9') return 0;
+    }
+    return 1;
+#else
+    size_t plen = strlen(SELF_UPDATE_URL_PREFIX);
+    size_t slen = strlen(SELF_UPDATE_URL_SUFFIX);
+    if (len <= plen + slen) return 0;
+    if (strncmp(url, SELF_UPDATE_URL_PREFIX, plen) != 0) return 0;
+    if (strcmp(url + len - slen, SELF_UPDATE_URL_SUFFIX) != 0) return 0;
+    return 1;
+#endif
+}
+
+#if SELF_UPDATE_PR_CHANNEL
+static int upd_read_token(char *out, size_t cap)
+{
+    out[0] = '\0';
+    int fd = open(SELF_UPDATE_TOKEN_PATH, O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[256];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    char extra = 0;
+    ssize_t more = n > 0 ? read(fd, &extra, 1) : 0;
+    close(fd);
+    if (n <= 0 || more > 0) {
+        memset(buf, 0, sizeof buf);
+        return 0;
+    }
+    buf[n] = '\0';
+    size_t start = 0;
+    while (buf[start] == ' ' || buf[start] == '\n' || buf[start] == '\r' || buf[start] == '\t') start++;
+    size_t end = strlen(buf + start);
+    while (end > 0) {
+        unsigned char c = (unsigned char)buf[start + end - 1];
+        if (c != ' ' && c != '\n' && c != '\r' && c != '\t') break;
+        end--;
+    }
+    if (end < 20 || end >= cap) {
+        memset(buf, 0, sizeof buf);
+        return 0;
+    }
+    for (size_t i = 0; i < end; ++i) {
+        unsigned char c = (unsigned char)buf[start + i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_')) {
+            memset(buf, 0, sizeof buf);
+            return 0;
+        }
+    }
+    memcpy(out, buf + start, end);
+    out[end] = '\0';
+    memset(buf, 0, sizeof buf);
     return 1;
 }
+#endif
 
 static int upd_valid_content_version(const char *s)
 {
@@ -497,6 +566,19 @@ static int upd_download_to_helper(const char *url, upd_stream_t *st, char *err, 
     av_dict_set(&opts, "seekable", "0", 0);
     av_dict_set(&opts, "reconnect", "0", 0);
     av_dict_set(&opts, "user_agent", "Nuvio-Pro-PS5-Updater", 0);
+#if SELF_UPDATE_PR_CHANNEL
+    char token[256];
+    char headers[384];
+    if (!upd_read_token(token, sizeof token)) {
+        snprintf(err, err_cap, "PR update token missing");
+        return -1;
+    }
+    snprintf(headers, sizeof headers,
+             "Authorization: Bearer %s\r\nAccept: application/octet-stream\r\n"
+             "X-GitHub-Api-Version: 2022-11-28\r\n", token);
+    memset(token, 0, sizeof token);
+    av_dict_set(&opts, "headers", headers, 0);
+#endif
     AVIOInterruptCB icb = {upd_avio_interrupt, NULL};
     AVIOContext *io = NULL;
     int rc = avio_open2(&io, url, AVIO_FLAG_READ, &icb, &opts);
@@ -840,6 +922,46 @@ static int upd_start_request(const char *body, size_t body_len, char *err, size_
 static void serve_self_update(int fd, const char *method, const char *path,
                               char *req, size_t got, size_t hl)
 {
+    if (strcmp(path, "/evo/update/pr-releases") == 0) {
+        if (strcmp(method, "GET") != 0) {
+            respond(fd, "405 Method Not Allowed", "application/json", "{}", 2);
+            return;
+        }
+#if !SELF_UPDATE_PR_CHANNEL
+        respond(fd, "404 Not Found", "application/json", "{}", 2);
+        return;
+#else
+        char token[256];
+        if (!upd_read_token(token, sizeof token)) {
+            respond(fd, "503 Service Unavailable", "application/json",
+                    "{\"error\":\"PR update token missing\"}", 35);
+            return;
+        }
+        char auth[320];
+        snprintf(auth, sizeof auth, "Authorization: Bearer %s", token);
+        memset(token, 0, sizeof token);
+        const char *headers[] = {
+            auth,
+            "Accept: application/vnd.github+json",
+            "X-GitHub-Api-Version: 2022-11-28",
+            "User-Agent: Nuvio-Pro-PS5-Updater"
+        };
+        char *body = NULL;
+        size_t length = 0;
+        int status = 0;
+        int rc = evo_net_http_get_sync(SELF_UPDATE_RELEASES_URL, headers, 4, &body, &length, &status);
+        memset(auth, 0, sizeof auth);
+        if (rc != 0 || !body || status != 200 || length == 0 || length > 8 * 1024 * 1024) {
+            free(body);
+            respond(fd, "502 Bad Gateway", "application/json",
+                    "{\"error\":\"Could not list PR releases\"}", 38);
+            return;
+        }
+        respond(fd, "200 OK", "application/json", body, length);
+        free(body);
+        return;
+#endif
+    }
     if (strcmp(path, "/evo/update/capabilities") == 0) {
         if (strcmp(method, "GET") != 0) {
             respond(fd, "405 Method Not Allowed", "application/json", "{}", 2);

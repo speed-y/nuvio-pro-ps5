@@ -14,10 +14,10 @@ The PS5 Homebrew Store catalog accepts pre-release tags. Use a fixed tag such as
 
 ## PR test releases
 
-Pull requests within the same repository publish a public GitHub prerelease after host checks and a new native build pass.
+Pull requests within the same repository publish a draft GitHub prerelease after host checks and a new native build pass.
 External fork pull requests cannot publish releases.
-The prerelease is not marked latest.
-Find the download on the repository Releases page without signing in.
+The draft stays hidden from people without push access.
+Find the download on the repository Releases page while signed in with push access.
 
 Checks run for pull requests and pushes to `main`, without duplicate feature-branch push runs.
 New commits cancel superseded check runs. All commits still run host, documentation and privacy checks.
@@ -40,10 +40,12 @@ See [Store listing](#store-listing).
 
 Download `PPSA99995.zip` and `SHA256SUMS` for installation. It unpacks to `PPSA99995/`.
 Install that folder beside the released `PPSA99996` title.
-The PR update check follows only the newest public `pr-<build>` release with a SHA-256 digest on `PPSA99995.zip`.
+The PR update check follows only the newest `pr-<build>` draft with a SHA-256 digest on `PPSA99995.zip`.
 The released title ignores those tags.
-An unauthenticated console can list a public prerelease and download its asset.
-A draft release returns 404 without a token, so earlier draft PR builds cannot update the console.
+A draft release returns 404 without a token.
+Put a GitHub token in `/data/nuvio-pr/github.token` so the PR app can list and download the draft.
+The token needs push access to this repository.
+Keep the token on the console. Do not commit it.
 Download `nuvio-pro-ps5-<version>.zip` for source and build receipts.
 CI artifacts remain available for 14 days. GitHub Release assets do not use that expiration.
 Asset URLs use the current repository, not the upstream repository.

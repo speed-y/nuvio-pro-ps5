@@ -1725,6 +1725,9 @@ def main():
         stamp_pr_ui_version(WORK/'ui')
         channel.rewrite_tree(evo/'projects/evoplayer')
         channel.stamp_param(evo/'projects/evoplayer/sce_sys/param.json')
+        replace_once(evo/'projects/evoplayer/src/evo_webui.c',
+                     '#define SELF_UPDATE_PR_CHANNEL 0',
+                     '#define SELF_UPDATE_PR_CHANNEL 1')
     bootstrap_metadata = None
     if args.auto_bootstrap is not None:
         payload = WORK/'bootstrap-promote.elf'

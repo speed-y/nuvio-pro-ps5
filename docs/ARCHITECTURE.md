@@ -420,6 +420,7 @@ the process's main thread served every request.
 | `/data/nuvio/addons.json` | Native addon manifest list |
 | `/data/nuvio/evo.log` | Private native diagnostics |
 | `/data/nuvio-pr/` | The same private files for the PR title |
+| `/data/nuvio-pr/github.token` | GitHub token the PR title uses to read draft releases |
 | `/data/homebrew/ps5-homebrew-dev` | Install staging and update backups |
 
 `control-5.elf` hashes the title's raw signed eboot on-console and writes an
@@ -506,7 +507,9 @@ The four-second discovery limit can still exclude slower responses.
 
 When the update check finds a newer `speed-y/nuvio-pro-ps5` release with a SHA-256 digest on `PPSA99996.zip`, the update prompt offers an Install button on PS5.
 The update check compares release tags with SemVer order.
-A PR build ignores those version tags. It follows the newest public `pr-<build>` release with a digest on `PPSA99995.zip`.
+A PR build ignores those version tags. It follows the newest `pr-<build>` draft with a digest on `PPSA99995.zip`.
+The PR title reads a GitHub token from `/data/nuvio-pr/github.token` and lists drafts through the title.
+The token needs push access. It stays on the console.
 A stable tag is newer than the same version with a prerelease suffix.
 `scripts/ps5-self-update.c` sends `/app0/self-updater.elf` to the loopback ELF loader on port 9021 and keeps that connection open.
 A size-bounded loader starts the helper and leaves the same connection as standard input and output.

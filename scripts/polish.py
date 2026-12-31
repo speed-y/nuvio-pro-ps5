@@ -1066,6 +1066,10 @@ def patch_release_check(nuvio):
     replace(service,
         'const LATEST_RELEASE_URL = "https://api.github.com/repos/NuvioMedia/NuvioTVSmart/releases/latest";',
         'const LATEST_RELEASE_URL = "https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases?per_page=100";')
+    replace(service,
+        'const response = await fetchImpl(LATEST_RELEASE_URL, {',
+        'const releaseUrl = globalThis.__NUVIO_PR__ ? "/evo/update/pr-releases" : LATEST_RELEASE_URL;\n'
+        '      const response = await fetchImpl(releaseUrl, {')
     replace(service, '''export function isRemoteAppVersionNewer(remote, local) {
   const remoteParts = parseAppVersionParts(remote);
   const localParts = parseAppVersionParts(local);
@@ -1214,7 +1218,7 @@ function prBuildNumber(version) {
 }
 
 export function parsePrRelease(release) {
-  if (!release || release.draft) {
+  if (!release) {
     return null;
   }
   const raw = releaseTag(release);
@@ -1227,7 +1231,10 @@ export function parsePrRelease(release) {
   const releaseUrl = String(release.html_url || "").trim()
     || "https://github.com/speed-y/nuvio-pro-ps5/releases";
   const storeDigest = String(storeZip && storeZip.digest || "").trim().match(/^sha256:([0-9a-f]{64})$/i);
-  const storeUrl = String(storeZip && storeZip.browser_download_url || "").trim();
+  const assetUrl = String(storeZip && storeZip.url || "").trim();
+  const storeUrl = assetUrl.startsWith("https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases/assets/")
+    ? assetUrl
+    : "";
   const storeSize = Number(storeZip && storeZip.size);
   const ps5Package = storeZip && storeUrl && storeDigest && Number.isFinite(storeSize) && storeSize > 0
     ? { url: storeUrl, sha256: storeDigest[1].toLowerCase(), size: Math.round(storeSize) }

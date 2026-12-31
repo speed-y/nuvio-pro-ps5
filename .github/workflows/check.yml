@@ -120,7 +120,7 @@ jobs:
           grep -qx 'release/PPSA99995.zip' ASSETS
           if grep -q 'PPSA99996\.zip' SHA256SUMS ASSETS; then exit 1; fi
           [[ $(grep -c '\.zip$' ASSETS) -ge 2 ]]
-      - name: Publish the public PR prerelease
+      - name: Publish the draft PR release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -138,10 +138,12 @@ jobs:
           PR head: ${HEAD_SHA}
           Tested merge commit: ${GITHUB_SHA}
 
+          This draft stays hidden from people without push access.
           Download PPSA99995.zip for installation, and SHA256SUMS to verify it.
           It unpacks to PPSA99995. Install that folder beside the released PPSA99996 title.
           This build keeps settings under /data/nuvio-pr.
-          Its update check follows the newest public pr-<number> release.
+          Put a GitHub token in /data/nuvio-pr/github.token so the PR app can read this draft.
+          Its update check follows the newest pr-<number> draft.
           The complete nuvio-pro-ps5 package includes source and build receipts.
           Close the PR title before replacing its app folder. Keep /data/nuvio for the released title.
 
@@ -149,7 +151,8 @@ jobs:
           EOF
           mapfile -t assets < release/ASSETS
           gh release create "$TAG" "${assets[@]}" --repo "$GH_REPO" \
-            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --target "$GITHUB_SHA" --draft --prerelease --latest=false \
             --title "PR #${PR_NUMBER} test build ${TAG} (${GITHUB_SHA:0:12})" --notes-file notes.md
-          echo "### Experimental download" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Draft download" >> "$GITHUB_STEP_SUMMARY"
+          echo "This draft is visible to collaborators with push access." >> "$GITHUB_STEP_SUMMARY"
           gh release view "$TAG" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"

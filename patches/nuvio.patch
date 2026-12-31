@@ -1573,7 +1573,7 @@
  const DEFAULT_TIMEOUT_MS = 8000;
  const DEFAULT_RETRY_DELAY_MS = 2000;
  const DEFAULT_MAX_ATTEMPTS = 2;
-@@ -29,147 +29,182 @@
+@@ -29,147 +29,185 @@
    return parts.length > 0 ? parts : null;
  }
  
@@ -1813,7 +1813,7 @@
 +}
 +
 +export function parsePrRelease(release) {
-+  if (!release || release.draft) {
++  if (!release) {
 +    return null;
 +  }
 +  const raw = releaseTag(release);
@@ -1826,7 +1826,10 @@
 +  const releaseUrl = String(release.html_url || "").trim()
 +    || "https://github.com/speed-y/nuvio-pro-ps5/releases";
 +  const storeDigest = String(storeZip && storeZip.digest || "").trim().match(/^sha256:([0-9a-f]{64})$/i);
-+  const storeUrl = String(storeZip && storeZip.browser_download_url || "").trim();
++  const assetUrl = String(storeZip && storeZip.url || "").trim();
++  const storeUrl = assetUrl.startsWith("https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases/assets/")
++    ? assetUrl
++    : "";
 +  const storeSize = Number(storeZip && storeZip.size);
 +  const ps5Package = storeZip && storeUrl && storeDigest && Number.isFinite(storeSize) && storeSize > 0
 +    ? { url: storeUrl, sha256: storeDigest[1].toLowerCase(), size: Math.round(storeSize) }
@@ -1877,7 +1880,17 @@
  }
  
  export async function getLatestAppUpdate({
-@@ -198,21 +233,7 @@
+@@ -183,7 +221,8 @@
+   }
+   return withRequestTimeout(
+     async (signal) => {
+-      const response = await fetchImpl(LATEST_RELEASE_URL, {
++      const releaseUrl = globalThis.__NUVIO_PR__ ? "/evo/update/pr-releases" : LATEST_RELEASE_URL;
++      const response = await fetchImpl(releaseUrl, {
+         method: "GET",
+         headers: {
+           Accept: "application/vnd.github+json"
+@@ -198,21 +237,7 @@
          throw error;
        }
  

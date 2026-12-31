@@ -37,8 +37,8 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(channel.release_version(), (ROOT / 'VERSION').read_text().strip())
         self.assertEqual(channel.version(), channel.release_version() + '-pr.4')
         self.assertEqual(channel.content_version(), '01.001.004')
-        rewritten = channel.rewrite_text('PPSA99996 /data/nuvio/nuvio.conf /download0/nuvio')
-        self.assertEqual(rewritten, 'PPSA99995 /data/nuvio-pr/nuvio.conf /download0/nuvio-pr')
+        rewritten = channel.rewrite_text('PPSA99996 /data/nuvio/nuvio.conf /data/nuvio/github.token /download0/nuvio')
+        self.assertEqual(rewritten, 'PPSA99995 /data/nuvio-pr/nuvio.conf /data/nuvio-pr/github.token /download0/nuvio-pr')
         with self.assertRaises(RuntimeError):
             channel.rewrite_text(rewritten)
 

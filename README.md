@@ -201,14 +201,15 @@ sessions all help. Send the firmware, the artifact hashes and the expected and
 observed behavior. Remove account details and private stream URLs from reports.
 See [Contributing](docs/CONTRIBUTING.md).
 
-For experimental testing, open [Releases](https://github.com/speed-y/nuvio-pro-ps5/releases) and select the newest `pr-<number>` prerelease.
+For experimental testing, sign in with push access and open [Releases](https://github.com/speed-y/nuvio-pro-ps5/releases).
+Select the newest `pr-<number>` draft.
 Download `PPSA99995.zip` and `SHA256SUMS`. It unpacks to `PPSA99995`.
 Install that folder beside the released `PPSA99996` title.
 The PR build keeps settings under `/data/nuvio-pr`.
-Its update check follows only the newest public PR release.
+Put a GitHub token with push access in `/data/nuvio-pr/github.token` so the PR app can read later drafts.
 The complete `nuvio-pro-ps5` package contains source and build receipts.
 Same-repository PRs publish these test candidates after Host checks and native compilation pass.
-They are public prereleases, not marked latest, and not console-validated.
+They are draft prereleases, hidden from people without push access, and not console-validated.
 Run one title at a time. Both titles use the same loopback UI port.
 See [Release](docs/RELEASE.md) for details.
 Documentation-only updates skip publication when they can reuse a successful native build or contain no application changes.

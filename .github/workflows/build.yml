@@ -20,7 +20,8 @@ on:
       artifact-name:
         value: ${{ jobs.build.outputs.artifact-name }}
 permissions:
-  contents: read
+  # Draft PR releases are visible only to a token with push access.
+  contents: write
 jobs:
   build:
     runs-on: ${{ inputs.runner }}
