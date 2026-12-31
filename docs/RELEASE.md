@@ -14,11 +14,10 @@ The PS5 Homebrew Store catalog accepts pre-release tags. Use a fixed tag such as
 
 ## PR test releases
 
-Pull requests within the same repository publish an experimental GitHub draft prerelease after host checks and a new native build pass.
+Pull requests within the same repository publish a draft GitHub prerelease after host checks and a new native build pass.
 External fork pull requests cannot publish releases.
-Draft releases remain private to repository collaborators.
-They stay hidden from the public and store scrapers.
-Find the download in the repository's Releases page when signed in, or in the publishing job's summary.
+The draft stays hidden from people without push access.
+Find the download on the repository Releases page while signed in with push access.
 
 Checks run for pull requests and pushes to `main`, without duplicate feature-branch push runs.
 New commits cancel superseded check runs. All commits still run host, documentation and privacy checks.
@@ -26,19 +25,32 @@ Documentation-only changes skip native compilation and publication.
 In a mixed PR, documentation updates reuse a successful verification record for identical non-Markdown source, when available.
 A missing record requires a build. Cancelling an unfinished build cannot create that record.
 
-The fixed tag is `pr-<number>-<tested-merge-commit-prefix>`.
+The tag is `pr-<build>`, where `<build>` is one higher than the previous numbered PR release.
+The app version is the branch `VERSION` plus `-pr.<build>`.
+The content version is `01.001.<build>`.
+The title identity is `PPSA99995`.
+Settings stay under `/data/nuvio-pr`.
 The release records the PR head and tested merge commit.
-It attaches the existing CI packages without rebuilding them, verifies their checksums, and does not replace earlier release assets on reruns.
-These releases publish as drafts and are not marked latest.
-They retain the app's content version and are test candidates, not store updates.
-The release notes explicitly state that console validation remains pending.
-The publishing job renames their store zip to `PPSA99996-pr-test.zip`, so the store catalog does not offer them.
+It attaches the existing CI packages without rebuilding them, and verifies their checksums.
+A published tag is not replaced.
+These builds are test candidates, not store updates.
+The release notes state that console validation remains pending.
+The store zip is `PPSA99995.zip`, so the store catalog does not offer it.
 See [Store listing](#store-listing).
 
-Download `PPSA99996-pr-test.zip` and `SHA256SUMS` for installation. It unpacks to the same `PPSA99996/` folder.
+Download `PPSA99995.zip` and `SHA256SUMS` for installation. It unpacks to `PPSA99995/`.
+Install that folder beside the released `PPSA99996` title.
+The PR update check follows only the newest `pr-<build>` draft with a SHA-256 digest on `PPSA99995.zip`.
+The released title ignores those tags.
+A draft release returns 404 without a token.
+Put a GitHub token in `/data/nuvio-pr/github.token` so the PR app can list and download the draft.
+The token needs push access to this repository.
+Keep the token on the console. Do not commit it.
 Download `nuvio-pro-ps5-<version>.zip` for source and build receipts.
 CI artifacts remain available for 14 days. GitHub Release assets do not use that expiration.
 Asset URLs use the current repository, not the upstream repository.
+Run the released title and the PR title one at a time. Both use the same loopback UI port.
+Console installation and PR updates remain pending checks.
 
 ## Cut a release
 
@@ -120,7 +132,7 @@ the listing fields.
 The job reads every published release that is not a draft, including pre-releases and PR test releases.
 It proposes the asset that has the listed asset's name, or the only zip in the release.
 On 2026-11-12 it moved the listing to the PR test release `pr-6-8a62b173aef4`.
-PR test releases therefore attach `PPSA99996-pr-test.zip` beside the source zip, and the job skips them.
+PR test releases therefore attach `PPSA99995.zip` beside the source zip, and the job skips them.
 Keep `PPSA99996.zip` only on `v*` releases.
 
 ## Startup helper

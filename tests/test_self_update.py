@@ -941,3 +941,44 @@ int main(void) {
                            check=True, timeout=30)
             subprocess.run([str(binary)], check=True, timeout=10)
 
+
+class PrUpdateUrlTests(unittest.TestCase):
+    def test_pr_channel_accepts_only_github_asset_urls(self):
+        compiler = shutil.which('clang') or shutil.which('cc')
+        if not compiler:
+            self.skipTest('Host C compiler unavailable')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'cJSON.h').write_text(source_file('addons/include/cJSON.h'))
+            (root / 'cJSON.c').write_text(source_file('addons/src/cJSON.c'))
+            token = root / 'github.token'
+            token.write_text('prtoken_abcdefghijklmnopqrstuv\n')
+            source = root / 'probe.c'
+            source.write_text(r'''
+#define SELF_UPDATE_HOST_TEST
+#define SELF_UPDATE_PR_CHANNEL 1
+#define SELF_UPDATE_TOKEN_PATH "%s"
+#include "ps5-self-update.c"
+static int upd_host_download_to_helper(const char *url, upd_stream_t *st, char *err, size_t err_cap) {
+    (void)url; (void)st; (void)err; (void)err_cap;
+    return -1;
+}
+int main(void) {
+    char token[256];
+    if (!upd_valid_url("https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases/assets/99")) return 1;
+    if (upd_valid_url("https://github.com/speed-y/nuvio-pro-ps5/releases/download/pr-9/PPSA99995.zip")) return 2;
+    if (upd_valid_url("https://api.github.com/repos/speed-y/nuvio-pro-ps5/releases/assets/99/extra")) return 3;
+    if (upd_valid_url("https://evil.example/releases/assets/99")) return 4;
+    if (!upd_read_token(token, sizeof token)) return 5;
+    if (strcmp(token, "prtoken_abcdefghijklmnopqrstuv") != 0) return 6;
+    return 0;
+}
+''' % token)
+            binary = root / 'probe'
+            subprocess.run([compiler, '-std=c11', '-D_DEFAULT_SOURCE', '-Wall', '-Wextra',
+                            '-I', str(ROOT / 'scripts'), '-I', str(root),
+                            str(source), str(root / 'cJSON.c'),
+                            '-lcrypto', '-lpthread', '-o', str(binary)],
+                           check=True, timeout=30)
+            subprocess.run([str(binary)], check=True, timeout=10)
+
